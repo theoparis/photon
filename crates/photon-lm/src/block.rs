@@ -63,7 +63,12 @@ impl TransformerBlock {
         rope_offset: usize,
         cache: &mut KvCache,
     ) -> Tensor<2> {
-        let x = x.to_device(&self.attn_norm.gamma.device());
+        let dev = self.attn_norm.gamma.device();
+        let x = if x.device() == dev {
+            x
+        } else {
+            x.to_device(&dev)
+        };
         let x = if x.dtype() == self.attn_norm.gamma.dtype() {
             x
         } else {
@@ -84,7 +89,12 @@ impl TransformerBlock {
         rope: &RotaryEmbedding,
         rope_offset: usize,
     ) -> Tensor<3> {
-        let x = x.to_device(&self.attn_norm.gamma.device());
+        let dev = self.attn_norm.gamma.device();
+        let x = if x.device() == dev {
+            x
+        } else {
+            x.to_device(&dev)
+        };
         let x = if x.dtype() == self.attn_norm.gamma.dtype() {
             x
         } else {

@@ -279,7 +279,11 @@ impl MultiHeadAttention {
         } else {
             scores.cast(FloatDType::F32)
         };
-        let scores = scores.add(causal_mask_offset(seq, total, rope_offset, &device));
+        let scores = if seq == 1 && rope_offset + 1 == total {
+            scores
+        } else {
+            scores.add(causal_mask_offset(seq, total, rope_offset, &device))
+        };
         let weights = activation::softmax(scores, 2);
         let weights = if weights.dtype() == v_all.dtype() {
             weights
@@ -351,8 +355,12 @@ impl MultiHeadAttention {
         } else {
             scores.cast(FloatDType::F32)
         };
-        let mask = causal_mask_offset(seq, seq, 0, &device).unsqueeze_dim::<4>(0);
-        let scores = scores.add(mask);
+        let scores = if seq == 1 {
+            scores
+        } else {
+            let mask = causal_mask_offset(seq, seq, 0, &device).unsqueeze_dim::<4>(0);
+            scores.add(mask)
+        };
         let weights = activation::softmax(scores, 3);
         let weights = if weights.dtype() == v.dtype() {
             weights

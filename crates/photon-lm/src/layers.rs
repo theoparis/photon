@@ -6,6 +6,14 @@
 
 use burn_tensor::{DType, Device, Distribution, FloatDType, Tensor, TensorData, activation};
 
+fn match_device<const D: usize>(x: Tensor<D>, target: &Device) -> Tensor<D> {
+    if x.device() == *target {
+        x
+    } else {
+        x.to_device(target)
+    }
+}
+
 fn match_dtype<const D: usize>(x: Tensor<D>, target: DType) -> Tensor<D> {
     if x.dtype() == target {
         x
@@ -45,7 +53,7 @@ impl Linear {
 
     /// Apply to a rank-2 tensor `[seq, in_dim]`.
     pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
-        let x = match_dtype(x.to_device(&self.weight.device()), self.weight.dtype());
+        let x = match_dtype(match_device(x, &self.weight.device()), self.weight.dtype());
         let bias = self.bias.clone().unsqueeze_dim::<2>(0);
         x.matmul(self.weight.clone()).add(bias)
     }
@@ -85,7 +93,7 @@ impl RmsNorm {
 
     /// Normalize a rank-2 tensor (variance computed in f32 for f16/bf16 stability).
     pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
-        let x = x.to_device(&self.gamma.device());
+        let x = match_device(x, &self.gamma.device());
         let out_dtype = self.gamma.dtype();
         let x_f32 = match_dtype(x, DType::F32);
         let mean_sq = x_f32.clone().powf_scalar(2.0).mean_dim(1);
@@ -231,18 +239,12 @@ impl RotaryEmbedding {
         let x_even = x.clone().narrow(3, 0, 1);
         let x_odd = x.narrow(3, 1, 1);
         let cos = match_dtype(
-            self.cos
-                .clone()
-                .narrow(0, offset, seq)
-                .to_device(&device)
+            match_device(self.cos.clone().narrow(0, offset, seq), &device)
                 .reshape([1, seq, half, 1]),
             dtype,
         );
         let sin = match_dtype(
-            self.sin
-                .clone()
-                .narrow(0, offset, seq)
-                .to_device(&device)
+            match_device(self.sin.clone().narrow(0, offset, seq), &device)
                 .reshape([1, seq, half, 1]),
             dtype,
         );
