@@ -1,6 +1,14 @@
 //! PHOTON losses: token cross-entropy plus recursive consistency.
 
-use burn_tensor::{Int, Tensor, activation};
+use burn_tensor::{DType, FloatDType, Int, Tensor, activation};
+
+fn to_f32<const D: usize>(x: Tensor<D>) -> Tensor<D> {
+    if x.dtype() == DType::F32 {
+        x
+    } else {
+        x.cast(FloatDType::F32)
+    }
+}
 
 use crate::index::Hierarchy;
 
@@ -15,15 +23,19 @@ pub struct LossParts {
     pub total: Tensor<1>,
 }
 
-/// Mean next-token negative log-likelihood.
+/// Mean next-token negative log-likelihood (computed in f32 for bf16/f16 stability).
 pub fn token_cross_entropy(logits: Tensor<2>, targets: Tensor<1, Int>) -> Tensor<1> {
+    let logits = to_f32(logits);
+    let targets = targets.to_device(&logits.device());
     let log_probs = activation::log_softmax(logits, 1);
     let index = targets.unsqueeze_dim::<2>(1);
     log_probs.gather(1, index).neg().mean()
 }
 
-/// Per-position cosine similarity along the feature dimension.
+/// Per-position cosine similarity along the feature dimension (computed in f32).
 pub fn cosine_similarity(a: Tensor<2>, b: Tensor<2>) -> Tensor<2> {
+    let a = to_f32(a);
+    let b = to_f32(b.to_device(&a.device()));
     let eps = 1e-8;
     let dot = a.clone().mul(b.clone()).sum_dim(1);
     let norm_a = a.powf_scalar(2.0).sum_dim(1).add_scalar(eps).sqrt();

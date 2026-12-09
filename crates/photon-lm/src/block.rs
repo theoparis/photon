@@ -1,6 +1,6 @@
 //! Pre-norm Transformer block shared by the context encoder and local decoder.
 
-use burn_tensor::{Device, Tensor};
+use burn_tensor::{Device, FloatDType, Tensor};
 
 use crate::{
     attention::{KvCache, MultiHeadAttention},
@@ -40,6 +40,16 @@ impl TransformerBlock {
         }
     }
 
+    /// Cast all block weights to `dtype`.
+    pub fn cast(self, dtype: FloatDType) -> Self {
+        Self {
+            attn_norm: self.attn_norm.cast(dtype),
+            attn: self.attn.cast(dtype),
+            ffn_norm: self.ffn_norm.cast(dtype),
+            ffn: self.ffn.cast(dtype),
+        }
+    }
+
     /// Apply the block. Attention is causal over `[seq, dim]`.
     pub fn forward(&self, x: Tensor<2>, rope: &RotaryEmbedding, rope_offset: usize) -> Tensor<2> {
         self.forward_cached(x, rope, rope_offset, &mut KvCache::new())
@@ -54,6 +64,11 @@ impl TransformerBlock {
         cache: &mut KvCache,
     ) -> Tensor<2> {
         let x = x.to_device(&self.attn_norm.gamma.device());
+        let x = if x.dtype() == self.attn_norm.gamma.dtype() {
+            x
+        } else {
+            x.cast(FloatDType::from(self.attn_norm.gamma.dtype()))
+        };
         let attn =
             self.attn
                 .forward_cached(self.attn_norm.forward(x.clone()), rope, rope_offset, cache);

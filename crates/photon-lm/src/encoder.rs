@@ -1,6 +1,6 @@
 //! Bottom-up hierarchical encoder: context chunker + context encoder.
 
-use burn_tensor::{Device, Tensor};
+use burn_tensor::{Device, FloatDType, Tensor};
 
 use crate::{
     attention::KvCache,
@@ -20,6 +20,17 @@ pub enum Chunker {
 }
 
 impl Chunker {
+    /// Cast chunker weights to `dtype`.
+    pub fn cast(self, dtype: FloatDType) -> Self {
+        match self {
+            Chunker::Concat => Chunker::Concat,
+            Chunker::Linear { linear, norm } => Chunker::Linear {
+                linear: linear.cast(dtype),
+                norm: norm.cast(dtype),
+            },
+        }
+    }
+
     /// Apply the chunker to `[units * chunk_len, in_dim]`.
     pub fn forward(&self, x: Tensor<2>, chunk_len: usize, out_dim: usize) -> Tensor<2> {
         let [rows, in_dim] = x.dims();
@@ -111,6 +122,18 @@ impl EncoderLevel {
                 cfg.rope_theta,
                 device,
             ),
+        }
+    }
+
+    /// Cast all level weights and RoPE tables to `dtype`.
+    pub fn cast(self, dtype: FloatDType) -> Self {
+        Self {
+            chunk_len: self.chunk_len,
+            in_dim: self.in_dim,
+            out_dim: self.out_dim,
+            chunker: self.chunker.cast(dtype),
+            blocks: self.blocks.into_iter().map(|b| b.cast(dtype)).collect(),
+            rope: self.rope.cast(dtype),
         }
     }
 

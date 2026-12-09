@@ -7,7 +7,7 @@
 
 use std::{collections::BTreeMap, fmt};
 
-use burn_tensor::{Device, Tensor, TensorData};
+use burn_tensor::{DType, Device, FloatDType, Tensor, TensorData};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -148,11 +148,16 @@ impl From<ConfigError> for BundleError {
 }
 
 fn put<const D: usize>(map: &mut BTreeMap<String, TensorEntry>, name: String, t: &Tensor<D>) {
+    let f32_t = if t.dtype() == DType::F32 {
+        t.clone()
+    } else {
+        t.clone().cast(FloatDType::F32)
+    };
     map.insert(
         name,
         TensorEntry {
             shape: t.dims().to_vec(),
-            data: t.clone().into_data().try_to_vec::<f32>().unwrap(),
+            data: f32_t.into_data().try_to_vec::<f32>().unwrap(),
         },
     );
 }
@@ -204,6 +209,7 @@ fn take_tensor<const D: usize>(
     name: &str,
     expected: [usize; D],
     device: &Device,
+    dtype: FloatDType,
 ) -> Result<Tensor<D>, BundleError> {
     let entry = map
         .remove(name)
@@ -222,10 +228,8 @@ fn take_tensor<const D: usize>(
             actual: vec![entry.data.len()],
         });
     }
-    Ok(Tensor::<D>::from_data(
-        TensorData::new(entry.data, expected),
-        device,
-    ))
+    let data = TensorData::new(entry.data, expected).convert_dtype(DType::from(dtype));
+    Ok(Tensor::<D>::from_data(data, (device, DType::from(dtype))))
 }
 
 fn put_block(map: &mut BTreeMap<String, TensorEntry>, prefix: &str, block: &TransformerBlock) {
@@ -275,6 +279,183 @@ fn put_block(map: &mut BTreeMap<String, TensorEntry>, prefix: &str, block: &Tran
         &block.ffn.down.weight,
     );
     put(map, format!("{prefix}.ffn.down.bias"), &block.ffn.down.bias);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn take_block_dtype(
+    map: &mut BTreeMap<String, TensorEntry>,
+    prefix: &str,
+    dim: usize,
+    ffn: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    qk_norm: bool,
+    attn_gate: bool,
+    eps: f64,
+    device: &Device,
+    dtype: FloatDType,
+) -> Result<TransformerBlock, BundleError> {
+    let q_dim = heads * head_dim;
+    let kv_dim = kv_heads * head_dim;
+    let attn_norm = crate::layers::RmsNorm {
+        gamma: take_tensor(
+            map,
+            &format!("{prefix}.attn_norm.gamma"),
+            [dim],
+            device,
+            dtype,
+        )?,
+        eps,
+    };
+    let qkv = Linear::from_parts(
+        take_tensor(
+            map,
+            &format!("{prefix}.attn.qkv.weight"),
+            [dim, q_dim + 2 * kv_dim],
+            device,
+            dtype,
+        )?,
+        take_tensor(
+            map,
+            &format!("{prefix}.attn.qkv.bias"),
+            [q_dim + 2 * kv_dim],
+            device,
+            dtype,
+        )?,
+    );
+    let out = Linear::from_parts(
+        take_tensor(
+            map,
+            &format!("{prefix}.attn.out.weight"),
+            [q_dim, dim],
+            device,
+            dtype,
+        )?,
+        take_tensor(
+            map,
+            &format!("{prefix}.attn.out.bias"),
+            [dim],
+            device,
+            dtype,
+        )?,
+    );
+    let (q_norm, k_norm) = if qk_norm {
+        (
+            Some(crate::layers::RmsNorm {
+                gamma: take_tensor(
+                    map,
+                    &format!("{prefix}.attn.q_norm.gamma"),
+                    [head_dim],
+                    device,
+                    dtype,
+                )?,
+                eps,
+            }),
+            Some(crate::layers::RmsNorm {
+                gamma: take_tensor(
+                    map,
+                    &format!("{prefix}.attn.k_norm.gamma"),
+                    [head_dim],
+                    device,
+                    dtype,
+                )?,
+                eps,
+            }),
+        )
+    } else {
+        (None, None)
+    };
+    let gate = if attn_gate {
+        Some(Linear::from_parts(
+            take_tensor(
+                map,
+                &format!("{prefix}.attn.gate.weight"),
+                [dim, q_dim],
+                device,
+                dtype,
+            )?,
+            take_tensor(
+                map,
+                &format!("{prefix}.attn.gate.bias"),
+                [q_dim],
+                device,
+                dtype,
+            )?,
+        ))
+    } else {
+        None
+    };
+    let attn = crate::attention::MultiHeadAttention {
+        qkv,
+        out,
+        heads,
+        kv_heads,
+        head_dim,
+        q_norm,
+        k_norm,
+        gate,
+    };
+    let ffn_norm = crate::layers::RmsNorm {
+        gamma: take_tensor(
+            map,
+            &format!("{prefix}.ffn_norm.gamma"),
+            [dim],
+            device,
+            dtype,
+        )?,
+        eps,
+    };
+    let ffn = crate::layers::FeedForward {
+        gate: Linear::from_parts(
+            take_tensor(
+                map,
+                &format!("{prefix}.ffn.gate.weight"),
+                [dim, ffn],
+                device,
+                dtype,
+            )?,
+            take_tensor(
+                map,
+                &format!("{prefix}.ffn.gate.bias"),
+                [ffn],
+                device,
+                dtype,
+            )?,
+        ),
+        up: Linear::from_parts(
+            take_tensor(
+                map,
+                &format!("{prefix}.ffn.up.weight"),
+                [dim, ffn],
+                device,
+                dtype,
+            )?,
+            take_tensor(map, &format!("{prefix}.ffn.up.bias"), [ffn], device, dtype)?,
+        ),
+        down: Linear::from_parts(
+            take_tensor(
+                map,
+                &format!("{prefix}.ffn.down.weight"),
+                [ffn, dim],
+                device,
+                dtype,
+            )?,
+            take_tensor(
+                map,
+                &format!("{prefix}.ffn.down.bias"),
+                [dim],
+                device,
+                dtype,
+            )?,
+        ),
+    };
+    Ok(TransformerBlock {
+        attn_norm,
+        attn,
+        ffn_norm,
+        ffn,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -589,8 +770,19 @@ impl Photon {
     /// Every tensor must be present. Place each component (a block, a level)
     /// on one device: forward moves activations between components only.
     pub fn from_bundle_placed(
+        bundle: PhotonBundle,
+        place: &dyn Fn(&str) -> Device,
+    ) -> Result<Self, BundleError> {
+        Self::from_bundle_placed_dtype(bundle, place, FloatDType::F32)
+    }
+
+    /// Build a model from a bundle with explicit per-tensor device placement
+    /// and weight `dtype` (converting each tensor before uploading to its
+    /// target device so `BF16`/`F16` weights never allocate full `F32` VRAM).
+    pub fn from_bundle_placed_dtype(
         mut bundle: PhotonBundle,
         place: &dyn Fn(&str) -> Device,
+        dtype: FloatDType,
     ) -> Result<Self, BundleError> {
         bundle.config.validate()?;
         let config = bundle.config.clone();
@@ -603,6 +795,7 @@ impl Photon {
             names::TOKEN_EMBED,
             [config.vocab, config.d_model],
             &place(names::TOKEN_EMBED),
+            dtype,
         )?;
         let decoder_embed =
             if decoder_d_model != config.d_model || map.contains_key(names::DECODER_TOKEN_EMBED) {
@@ -611,6 +804,7 @@ impl Photon {
                     names::DECODER_TOKEN_EMBED,
                     [config.vocab, decoder_d_model],
                     &place(names::DECODER_TOKEN_EMBED),
+                    dtype,
                 )?)
             } else {
                 None
@@ -621,12 +815,14 @@ impl Photon {
                 names::LM_HEAD_WEIGHT,
                 [decoder_d_model, config.vocab],
                 &place(names::LM_HEAD_WEIGHT),
+                dtype,
             )?,
             take_tensor(
                 map,
                 names::LM_HEAD_BIAS,
                 [config.vocab],
                 &place(names::LM_HEAD_BIAS),
+                dtype,
             )?,
         );
 
@@ -643,35 +839,40 @@ impl Photon {
                 &names::start(l),
                 [cfg.hidden],
                 &place(&names::start(l)),
+                dtype,
             )?);
 
             let enc_dev = place(&names::enc_chunker_weight(l));
             let max_units = config.max_seq_len / config.cumulative_chunk(l - 1);
-            let mut enc = EncoderLevel::new(&cfg, prev, max_units, config.norm_eps, &enc_dev);
+            let mut enc =
+                EncoderLevel::new(&cfg, prev, max_units, config.norm_eps, &enc_dev).cast(dtype);
             if let Chunker::Linear { linear, norm } = &mut enc.chunker {
                 linear.weight = take_tensor(
                     map,
                     &names::enc_chunker_weight(l),
                     [cfg.chunk_len * prev, cfg.hidden],
                     &place(&names::enc_chunker_weight(l)),
+                    dtype,
                 )?;
                 linear.bias = take_tensor(
                     map,
                     &names::enc_chunker_bias(l),
                     [cfg.hidden],
                     &place(&names::enc_chunker_bias(l)),
+                    dtype,
                 )?;
                 norm.gamma = take_tensor(
                     map,
                     &names::enc_chunker_norm(l),
                     [cfg.chunk_len * prev],
                     &place(&names::enc_chunker_norm(l)),
+                    dtype,
                 )?;
             }
             for b in 0..enc.blocks.len() {
                 let prefix = names::block(l, "enc", b);
                 let block_dev = place(&format!("{prefix}.attn_norm.gamma"));
-                enc.blocks[b] = load_block(
+                enc.blocks[b] = take_block_dtype(
                     map,
                     &prefix,
                     cfg.hidden,
@@ -683,29 +884,33 @@ impl Photon {
                     cfg.attn_gate,
                     config.norm_eps,
                     &block_dev,
+                    dtype,
                 )?;
             }
             encoder.push(enc);
 
             let dec_dev = place(&names::dec_converter_weight(l));
             let max_seq = cfg.converter_rank + cfg.chunk_len - 1;
-            let mut dec = DecoderLevel::new(&cfg, dec_prev, max_seq, config.norm_eps, &dec_dev);
+            let mut dec =
+                DecoderLevel::new(&cfg, dec_prev, max_seq, config.norm_eps, &dec_dev).cast(dtype);
             dec.converter.linear.weight = take_tensor(
                 map,
                 &names::dec_converter_weight(l),
                 [cfg.hidden, cfg.converter_rank * dec_prev],
                 &place(&names::dec_converter_weight(l)),
+                dtype,
             )?;
             dec.converter.linear.bias = take_tensor(
                 map,
                 &names::dec_converter_bias(l),
                 [cfg.converter_rank * dec_prev],
                 &place(&names::dec_converter_bias(l)),
+                dtype,
             )?;
             for b in 0..dec.local.blocks.len() {
                 let prefix = names::block(l, "dec", b);
                 let block_dev = place(&format!("{prefix}.attn_norm.gamma"));
-                dec.local.blocks[b] = load_block(
+                dec.local.blocks[b] = take_block_dtype(
                     map,
                     &prefix,
                     dec_prev,
@@ -717,6 +922,7 @@ impl Photon {
                     cfg.attn_gate,
                     config.norm_eps,
                     &block_dev,
+                    dtype,
                 )?;
             }
             dec.local.out_proj.weight = take_tensor(
@@ -724,12 +930,14 @@ impl Photon {
                 &names::dec_out_proj_weight(l),
                 [dec_prev, dec_prev],
                 &place(&names::dec_out_proj_weight(l)),
+                dtype,
             )?;
             dec.local.out_proj.bias = take_tensor(
                 map,
                 &names::dec_out_proj_bias(l),
                 [dec_prev],
                 &place(&names::dec_out_proj_bias(l)),
+                dtype,
             )?;
             decoder.push(dec);
         }

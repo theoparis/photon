@@ -1,6 +1,6 @@
 //! Multi-head causal attention and masks.
 
-use burn_tensor::{Device, Tensor, TensorData, activation};
+use burn_tensor::{DType, Device, FloatDType, Tensor, TensorData, activation};
 
 use crate::layers::{Linear, RmsNorm, RotaryEmbedding};
 
@@ -15,14 +15,33 @@ pub fn causal_mask(seq: usize, device: &Device) -> Tensor<3> {
 /// Additive causal mask for `seq` new queries against `total` keys, where the
 /// first new query sits at absolute position `offset`.
 pub fn causal_mask_offset(seq: usize, total: usize, offset: usize, device: &Device) -> Tensor<3> {
+    causal_mask_offset_dtype(seq, total, offset, device, FloatDType::F32)
+}
+
+/// Additive causal mask in a specific floating-point `dtype`.
+///
+/// Uses `-1e4` for `F16` (whose max finite value is 65504) and [`MASK_VALUE`]
+/// for wider types.
+pub fn causal_mask_offset_dtype(
+    seq: usize,
+    total: usize,
+    offset: usize,
+    device: &Device,
+    dtype: FloatDType,
+) -> Tensor<3> {
     assert!(offset + seq <= total, "mask window exceeds the key length");
-    let mut data = vec![MASK_VALUE; seq * total];
+    let mask_val = match dtype {
+        FloatDType::F16 => -1.0e4,
+        _ => MASK_VALUE,
+    };
+    let mut data = vec![mask_val; seq * total];
     for i in 0..seq {
         for j in 0..=(offset + i) {
             data[i * total + j] = 0.0;
         }
     }
-    Tensor::<2>::from_data(TensorData::new(data, [seq, total]), device).reshape([1, seq, total])
+    let data = TensorData::new(data, [seq, total]).convert_dtype(DType::from(dtype));
+    Tensor::<2>::from_data(data, (device, DType::from(dtype))).reshape([1, seq, total])
 }
 
 /// Key/value cache for one attention layer, `[heads, seq, head_dim]`.
@@ -170,6 +189,20 @@ impl MultiHeadAttention {
         self.kv_heads * self.head_dim
     }
 
+    /// Cast all attention weights to `dtype`.
+    pub fn cast(self, dtype: FloatDType) -> Self {
+        Self {
+            qkv: self.qkv.cast(dtype),
+            out: self.out.cast(dtype),
+            heads: self.heads,
+            kv_heads: self.kv_heads,
+            head_dim: self.head_dim,
+            q_norm: self.q_norm.map(|n| n.cast(dtype)),
+            k_norm: self.k_norm.map(|n| n.cast(dtype)),
+            gate: self.gate.map(|g| g.cast(dtype)),
+        }
+    }
+
     /// Apply causal self-attention to `[seq, dim]`.
     pub fn forward(&self, x: Tensor<2>, rope: &RotaryEmbedding, rope_offset: usize) -> Tensor<2> {
         self.forward_cached(x, rope, rope_offset, &mut KvCache::new())
@@ -239,9 +272,20 @@ impl MultiHeadAttention {
         };
 
         let scale = (head_dim as f32).sqrt();
+        let val_dtype = FloatDType::from(v_all.dtype());
         let scores = q.matmul(k_all.swap_dims(1, 2)).div_scalar(scale);
+        let scores = if scores.dtype() == DType::F32 {
+            scores
+        } else {
+            scores.cast(FloatDType::F32)
+        };
         let scores = scores.add(causal_mask_offset(seq, total, rope_offset, &device));
         let weights = activation::softmax(scores, 2);
+        let weights = if weights.dtype() == v_all.dtype() {
+            weights
+        } else {
+            weights.cast(val_dtype)
+        };
         let context = weights.matmul(v_all);
         let merged = context.swap_dims(0, 1).reshape([seq, q_dim]);
         let merged = match gate {

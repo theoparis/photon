@@ -1,6 +1,6 @@
 //! PHOTON model assembly and forward pass.
 
-use burn_tensor::{Device, Distribution, Int, Tensor};
+use burn_tensor::{Device, Distribution, FloatDType, Int, Tensor};
 
 use crate::{
     config::PhotonConfig, decoder::DecoderLevel, encoder::EncoderLevel, index::Hierarchy,
@@ -107,6 +107,25 @@ impl Photon {
             decoder,
             lm_head,
             start_latents,
+        }
+    }
+
+    /// Cast all model parameters and RoPE tables to `dtype` (e.g. `FloatDType::BF16`
+    /// or `FloatDType::F16`).
+    pub fn cast(self, dtype: FloatDType) -> Self {
+        Self {
+            config: self.config,
+            device: self.device,
+            embed: self.embed.cast(dtype),
+            decoder_embed: self.decoder_embed.map(|e| e.cast(dtype)),
+            encoder: self.encoder.into_iter().map(|e| e.cast(dtype)).collect(),
+            decoder: self.decoder.into_iter().map(|d| d.cast(dtype)).collect(),
+            lm_head: self.lm_head.cast(dtype),
+            start_latents: self
+                .start_latents
+                .into_iter()
+                .map(|s| s.cast(dtype))
+                .collect(),
         }
     }
 
@@ -237,6 +256,11 @@ impl Photon {
 fn shift_right(x: Tensor<2>, start: &Tensor<1>, units: usize) -> Tensor<2> {
     assert_eq!(x.dims()[0], units);
     let x = x.to_device(&start.device());
+    let x = if x.dtype() == start.dtype() {
+        x
+    } else {
+        x.cast(FloatDType::from(start.dtype()))
+    };
     let start = start.clone().unsqueeze_dim::<2>(0);
     if units == 1 {
         return start;
@@ -383,6 +407,74 @@ mod tests {
                     "token 5 changed logits at position {pos}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bf16_and_f16_forward_and_loss_match_f32() {
+        let device = device();
+        let f32_model = Photon::new(PhotonConfig::tiny(), &device);
+        let bundle = f32_model.to_bundle();
+        let tokens = Tensor::<1, Int>::from_ints([1i32, 2, 3, 4, 5, 6, 7, 8], &device);
+
+        let f32_out = f32_model.forward(tokens.clone());
+        let f32_logits: Vec<f32> = f32_out
+            .reconstruction_logits
+            .clone()
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        let f32_loss = crate::loss::photon_loss(
+            f32_out.reconstruction_logits,
+            tokens.clone(),
+            &f32_out.reconstructions,
+            &f32_out.encoder_states,
+            &f32_out.hierarchy,
+            0.5,
+        )
+        .total
+        .into_scalar::<f32>();
+
+        for (dtype, tol) in [(FloatDType::BF16, 0.15f32), (FloatDType::F16, 0.05f32)] {
+            let low = Photon::from_bundle_placed_dtype(bundle.clone(), &|_| device.clone(), dtype)
+                .unwrap();
+            assert_eq!(low.embed.dtype(), burn_tensor::DType::from(dtype));
+            let out = low.forward(tokens.clone());
+            assert_eq!(
+                out.reconstruction_logits.dtype(),
+                burn_tensor::DType::from(dtype)
+            );
+            let logits: Vec<f32> = out
+                .reconstruction_logits
+                .clone()
+                .cast(FloatDType::F32)
+                .into_data()
+                .try_to_vec()
+                .unwrap();
+            let max_diff = f32_logits
+                .iter()
+                .zip(&logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < tol,
+                "{dtype:?} max logit diff {max_diff} >= {tol}"
+            );
+
+            let loss = crate::loss::photon_loss(
+                out.reconstruction_logits,
+                tokens.clone(),
+                &out.reconstructions,
+                &out.encoder_states,
+                &out.hierarchy,
+                0.5,
+            )
+            .total
+            .into_scalar::<f32>();
+            assert!(
+                (loss - f32_loss).abs() < tol,
+                "{dtype:?} loss {loss} vs f32 {f32_loss}"
+            );
         }
     }
 }

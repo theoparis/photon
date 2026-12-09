@@ -4,7 +4,15 @@
 //! Burn's `Module`: there is no training loop or recorder yet, and the GGUF
 //! converter will assign weights directly.
 
-use burn_tensor::{Device, Distribution, Tensor, TensorData, activation};
+use burn_tensor::{DType, Device, Distribution, FloatDType, Tensor, TensorData, activation};
+
+fn match_dtype<const D: usize>(x: Tensor<D>, target: DType) -> Tensor<D> {
+    if x.dtype() == target {
+        x
+    } else {
+        x.cast(FloatDType::from(target))
+    }
+}
 
 /// A dense affine map, `y = x W + b`.
 #[derive(Debug, Clone)]
@@ -27,9 +35,17 @@ impl Linear {
         Self { weight, bias }
     }
 
+    /// Cast weight and bias to `dtype`.
+    pub fn cast(self, dtype: FloatDType) -> Self {
+        Self {
+            weight: self.weight.cast(dtype),
+            bias: self.bias.cast(dtype),
+        }
+    }
+
     /// Apply to a rank-2 tensor.
     pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
-        let x = x.to_device(&self.weight.device());
+        let x = match_dtype(x.to_device(&self.weight.device()), self.weight.dtype());
         let bias = self.bias.clone().unsqueeze_dim::<2>(0);
         x.matmul(self.weight.clone()).add(bias)
     }
@@ -51,12 +67,22 @@ impl RmsNorm {
         }
     }
 
-    /// Normalize a rank-2 tensor.
+    /// Cast scale parameter to `dtype`.
+    pub fn cast(self, dtype: FloatDType) -> Self {
+        Self {
+            gamma: self.gamma.cast(dtype),
+            eps: self.eps,
+        }
+    }
+
+    /// Normalize a rank-2 tensor (variance computed in f32 for f16/bf16 stability).
     pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
         let x = x.to_device(&self.gamma.device());
-        let mean_sq = x.clone().powf_scalar(2.0).mean_dim(1);
+        let out_dtype = self.gamma.dtype();
+        let x_f32 = match_dtype(x, DType::F32);
+        let mean_sq = x_f32.clone().powf_scalar(2.0).mean_dim(1);
         let denom = mean_sq.add_scalar(self.eps).sqrt();
-        let normed = x.div(denom);
+        let normed = match_dtype(x_f32.div(denom), out_dtype);
         let gamma = self.gamma.clone().unsqueeze_dim::<2>(0);
         normed.mul(gamma)
     }
@@ -77,6 +103,15 @@ impl FeedForward {
             gate: Linear::new(dim, hidden, device),
             up: Linear::new(dim, hidden, device),
             down: Linear::new(hidden, dim, device),
+        }
+    }
+
+    /// Cast all projections to `dtype`.
+    pub fn cast(self, dtype: FloatDType) -> Self {
+        Self {
+            gate: self.gate.cast(dtype),
+            up: self.up.cast(dtype),
+            down: self.down.cast(dtype),
         }
     }
 
@@ -136,6 +171,16 @@ impl RotaryEmbedding {
         }
     }
 
+    /// Cast precomputed `cos`/`sin` tables to `dtype`.
+    pub fn cast(self, dtype: FloatDType) -> Self {
+        Self {
+            cos: self.cos.cast(dtype),
+            sin: self.sin.cast(dtype),
+            head_dim: self.head_dim,
+            rotary_dim: self.rotary_dim,
+        }
+    }
+
     /// Rotate `[heads, seq, head_dim]` queries/keys starting at position `offset`.
     pub fn apply(&self, x: Tensor<3>, offset: usize) -> Tensor<3> {
         let [heads, seq, head_dim] = x.dims();
@@ -150,19 +195,27 @@ impl RotaryEmbedding {
 
     fn rotate(&self, x: Tensor<3>, offset: usize, heads: usize, seq: usize) -> Tensor<3> {
         let half = self.rotary_dim / 2;
+        let device = x.device();
+        let dtype = x.dtype();
         let x = x.reshape([heads, seq, half, 2]);
         let x_even = x.clone().narrow(3, 0, 1);
         let x_odd = x.narrow(3, 1, 1);
-        let cos = self
-            .cos
-            .clone()
-            .narrow(0, offset, seq)
-            .reshape([1, seq, half, 1]);
-        let sin = self
-            .sin
-            .clone()
-            .narrow(0, offset, seq)
-            .reshape([1, seq, half, 1]);
+        let cos = match_dtype(
+            self.cos
+                .clone()
+                .narrow(0, offset, seq)
+                .to_device(&device)
+                .reshape([1, seq, half, 1]),
+            dtype,
+        );
+        let sin = match_dtype(
+            self.sin
+                .clone()
+                .narrow(0, offset, seq)
+                .to_device(&device)
+                .reshape([1, seq, half, 1]),
+            dtype,
+        );
         let even = x_even
             .clone()
             .mul(cos.clone())

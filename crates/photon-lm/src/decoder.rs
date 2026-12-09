@@ -1,6 +1,6 @@
 //! Top-down hierarchical decoder: context converter + local causal decoder.
 
-use burn_tensor::{Device, Tensor};
+use burn_tensor::{Device, FloatDType, Tensor};
 
 use crate::{
     attention::KvCache,
@@ -25,6 +25,15 @@ impl ContextConverter {
             linear: Linear::new(cfg.hidden, cfg.converter_rank * out_dim, device),
             rank: cfg.converter_rank,
             out_dim,
+        }
+    }
+
+    /// Cast converter weights to `dtype`.
+    pub fn cast(self, dtype: FloatDType) -> Self {
+        Self {
+            linear: self.linear.cast(dtype),
+            rank: self.rank,
+            out_dim: self.out_dim,
         }
     }
 
@@ -105,6 +114,18 @@ impl LocalContextDecoder {
                 cfg.rope_theta,
                 device,
             ),
+        }
+    }
+
+    /// Cast all local decoder weights and RoPE tables to `dtype`.
+    pub fn cast(self, dtype: FloatDType) -> Self {
+        Self {
+            rank: self.rank,
+            chunk_len: self.chunk_len,
+            dim: self.dim,
+            blocks: self.blocks.into_iter().map(|b| b.cast(dtype)).collect(),
+            out_proj: self.out_proj.cast(dtype),
+            rope: self.rope.cast(dtype),
         }
     }
 
@@ -206,6 +227,14 @@ impl DecoderLevel {
         Self {
             converter: ContextConverter::new(cfg, out_dim, device),
             local: LocalContextDecoder::new(cfg, out_dim, max_seq, norm_eps, device),
+        }
+    }
+
+    /// Cast converter and local decoder weights to `dtype`.
+    pub fn cast(self, dtype: FloatDType) -> Self {
+        Self {
+            converter: self.converter.cast(dtype),
+            local: self.local.cast(dtype),
         }
     }
 
