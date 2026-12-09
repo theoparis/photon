@@ -8,11 +8,12 @@ use photon_distill::{
     optim::{AdamWConfig, TrainablePhoton},
     parse_dtype, train,
 };
-use photon_lm::{Photon, PhotonConfig, burn_tensor::Device};
+use photon_lm::{LevelConfig, Photon, PhotonConfig, burn_tensor::Device, config::ChunkerKind};
 use std::{env, path::PathBuf};
 
 const USAGE: &str = "\
-usage: photon-distill [--bundle <in.photon|in.json> | --tiny]
+usage: photon-distill [--bundle <in.photon|in.json> | --tiny | --drafter --vocab V]
+                      [--d-model N] [--chunk-len N]
                       [--out <out.photon>] [--data <tokens.bin>]
                       [--teacher <logits.klogits>]
                       [--backend flex|cuda|wgpu|cpu] [--dtype f32|bf16|f16]
@@ -21,6 +22,23 @@ usage: photon-distill [--bundle <in.photon|in.json> | --tiny]
                       [--kd-weight F] [--kd-temp F] [--grad-clip F]
                       [--freeze-embed] [--log-every N] [--save-every N]
 ";
+
+fn drafter_config(vocab: usize, d_model: usize, chunk_len: usize) -> PhotonConfig {
+    let heads = (d_model / 64).max(2);
+    let mut level1 = LevelConfig::new(chunk_len, d_model, heads, 2, ChunkerKind::Linear);
+    level1.encoder_layers = 2;
+    level1.decoder_layers = 2;
+    level1.ffn_mult = 2;
+    PhotonConfig {
+        vocab,
+        d_model,
+        decoder_d_model: None,
+        max_seq_len: 1024,
+        levels: vec![level1],
+        recursive_weight: 0.5,
+        norm_eps: 1e-5,
+    }
+}
 
 fn resolve_device(backend: Option<&str>) -> Result<Device> {
     match backend {
@@ -44,6 +62,10 @@ fn resolve_device(backend: Option<&str>) -> Result<Device> {
 fn main() -> Result<()> {
     let mut bundle_path: Option<PathBuf> = None;
     let mut tiny = false;
+    let mut drafter = false;
+    let mut drafter_vocab: Option<usize> = None;
+    let mut drafter_d_model = 256usize;
+    let mut drafter_chunk_len = 4usize;
     let mut out_path: Option<PathBuf> = None;
     let mut data_path: Option<PathBuf> = None;
     let mut teacher_path: Option<PathBuf> = None;
@@ -72,6 +94,10 @@ fn main() -> Result<()> {
             }
             "--bundle" => bundle_path = Some(PathBuf::from(args.next().context("--bundle")?)),
             "--tiny" => tiny = true,
+            "--drafter" => drafter = true,
+            "--vocab" => drafter_vocab = Some(args.next().context("--vocab")?.parse()?),
+            "--d-model" => drafter_d_model = args.next().context("--d-model")?.parse()?,
+            "--chunk-len" => drafter_chunk_len = args.next().context("--chunk-len")?.parse()?,
             "--out" => out_path = Some(PathBuf::from(args.next().context("--out")?)),
             "--data" => data_path = Some(PathBuf::from(args.next().context("--data")?)),
             "--teacher" => teacher_path = Some(PathBuf::from(args.next().context("--teacher")?)),
@@ -97,15 +123,22 @@ fn main() -> Result<()> {
     let device = resolve_device(backend.as_deref())?;
     let dtype = parse_dtype(&dtype_str)?;
 
-    let model = match (bundle_path, tiny) {
-        (Some(path), false) => {
+    let model = match (bundle_path, tiny, drafter) {
+        (Some(path), false, false) => {
             let bundle = load_bundle(&path)?;
             Photon::from_bundle_placed_dtype(bundle, &|_| device.clone(), dtype)
                 .context("loading bundle")?
         }
-        (None, true) => Photon::new(PhotonConfig::tiny(), &device).cast(dtype),
-        (Some(_), true) => bail!("pass either --bundle or --tiny, not both"),
-        (None, false) => bail!("pass --bundle <path> or --tiny\n{USAGE}"),
+        (None, true, false) => Photon::new(PhotonConfig::tiny(), &device).cast(dtype),
+        (None, false, true) => {
+            let vocab = drafter_vocab.context("--drafter requires --vocab <V>")?;
+            let cfg = drafter_config(vocab, drafter_d_model, drafter_chunk_len);
+            Photon::new(cfg, &device).cast(dtype)
+        }
+        (None, false, false) => {
+            bail!("pass --bundle <path>, --tiny, or --drafter --vocab <V>\n{USAGE}")
+        }
+        _ => bail!("pass only one of --bundle, --tiny, or --drafter"),
     };
 
     let vocab = model.config.vocab;
