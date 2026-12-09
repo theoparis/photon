@@ -43,11 +43,19 @@ impl Linear {
         }
     }
 
-    /// Apply to a rank-2 tensor.
+    /// Apply to a rank-2 tensor `[seq, in_dim]`.
     pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
         let x = match_dtype(x.to_device(&self.weight.device()), self.weight.dtype());
         let bias = self.bias.clone().unsqueeze_dim::<2>(0);
         x.matmul(self.weight.clone()).add(bias)
+    }
+
+    /// Apply to a rank-3 tensor `[batch, seq, in_dim]`.
+    pub fn forward_3d(&self, x: Tensor<3>) -> Tensor<3> {
+        let [batch, seq, in_dim] = x.dims();
+        let out_dim = self.bias.dims()[0];
+        self.forward(x.reshape([batch * seq, in_dim]))
+            .reshape([batch, seq, out_dim])
     }
 }
 
@@ -86,6 +94,13 @@ impl RmsNorm {
         let gamma = self.gamma.clone().unsqueeze_dim::<2>(0);
         normed.mul(gamma)
     }
+
+    /// Normalize a rank-3 tensor `[batch, seq, dim]`.
+    pub fn forward_3d(&self, x: Tensor<3>) -> Tensor<3> {
+        let [batch, seq, dim] = x.dims();
+        self.forward(x.reshape([batch * seq, dim]))
+            .reshape([batch, seq, dim])
+    }
 }
 
 /// SwiGLU feed-forward network.
@@ -115,11 +130,18 @@ impl FeedForward {
         }
     }
 
-    /// Apply the block.
+    /// Apply the block to `[seq, dim]`.
     pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
         let gate = activation::silu(self.gate.forward(x.clone()));
         let up = self.up.forward(x);
         self.down.forward(gate.mul(up))
+    }
+
+    /// Apply the block to `[batch, seq, dim]`.
+    pub fn forward_3d(&self, x: Tensor<3>) -> Tensor<3> {
+        let [batch, seq, dim] = x.dims();
+        self.forward(x.reshape([batch * seq, dim]))
+            .reshape([batch, seq, dim])
     }
 }
 
@@ -191,6 +213,14 @@ impl RotaryEmbedding {
         let rotated = x.clone().narrow(2, 0, self.rotary_dim);
         let tail = x.narrow(2, self.rotary_dim, head_dim - self.rotary_dim);
         Tensor::cat(vec![self.rotate(rotated, offset, heads, seq), tail], 2)
+    }
+
+    /// Rotate `[batch, heads, seq, head_dim]` queries/keys starting at position `offset`.
+    pub fn apply_batched(&self, x: Tensor<4>, offset: usize) -> Tensor<4> {
+        let [batch, heads, seq, head_dim] = x.dims();
+        assert_eq!(head_dim, self.head_dim, "RoPE head_dim mismatch");
+        self.apply(x.reshape([batch * heads, seq, head_dim]), offset)
+            .reshape([batch, heads, seq, head_dim])
     }
 
     fn rotate(&self, x: Tensor<3>, offset: usize, heads: usize, seq: usize) -> Tensor<3> {

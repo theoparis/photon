@@ -4,7 +4,7 @@ use burn_tensor::{Device, FloatDType, Tensor};
 
 use crate::{
     attention::KvCache,
-    block::{TransformerBlock, run_blocks, run_blocks_cached},
+    block::{TransformerBlock, run_blocks, run_blocks_batched, run_blocks_cached},
     config::LevelConfig,
     layers::{Linear, RotaryEmbedding},
 };
@@ -43,6 +43,14 @@ impl ContextConverter {
         self.linear
             .forward(x)
             .reshape([units, self.rank, self.out_dim])
+    }
+
+    /// `[batch, units, D_l] -> [batch, units, R_l, D_{l-1}]`.
+    pub fn forward_batched(&self, x: Tensor<3>) -> Tensor<4> {
+        let [batch, units, _] = x.dims();
+        self.linear
+            .forward_3d(x)
+            .reshape([batch, units, self.rank, self.out_dim])
     }
 }
 
@@ -135,27 +143,49 @@ impl LocalContextDecoder {
     /// Returns the reconstructed targets with the same shape.
     pub fn forward_teacher(&self, prefix: Tensor<3>, targets: Tensor<2>) -> Tensor<2> {
         let [units, rank, dim] = prefix.dims();
+        let [rows, target_dim] = targets.dims();
+        self.forward_teacher_batched(
+            prefix.reshape([1, units, rank, dim]),
+            targets.reshape([1, rows, target_dim]),
+        )
+        .squeeze_dim::<2>(0)
+    }
+
+    /// Batched teacher-forced reconstruction of `[batch, units * C_l, dim]` targets.
+    ///
+    /// `prefix` is `[batch, units, R_l, dim]` and `targets` is `[batch, units * C_l, dim]`.
+    /// Collapses `batch * units` into one batched attention pass instead of looping
+    /// over chunks.
+    pub fn forward_teacher_batched(&self, prefix: Tensor<4>, targets: Tensor<3>) -> Tensor<3> {
+        let [batch, units, rank, dim] = prefix.dims();
         assert_eq!(rank, self.rank);
         assert_eq!(dim, self.dim);
-        let [rows, target_dim] = targets.dims();
+        let [t_batch, rows, target_dim] = targets.dims();
+        assert_eq!(t_batch, batch);
         assert_eq!(target_dim, self.dim);
         assert_eq!(rows, units * self.chunk_len);
 
         let targets = targets.to_device(&prefix.device());
-        let targets = targets.reshape([units, self.chunk_len, self.dim]);
-        let mut outs = Vec::with_capacity(units);
-        for g in 0..units {
-            let prefix_g = prefix.clone().narrow(0, g, 1).squeeze_dim::<2>(0);
-            let target_g = targets.clone().narrow(0, g, 1).squeeze_dim::<2>(0);
-            let target_in = target_g.narrow(0, 0, self.chunk_len - 1);
-            let seq = Tensor::cat(vec![prefix_g, target_in], 0);
-            let y = run_blocks(&self.blocks, seq, &self.rope, 0);
-            // Position R-1 predicts x_0, ..., position R+C-2 predicts x_{C-1}.
-            let pred = y.narrow(0, self.rank - 1, self.chunk_len);
-            outs.push(pred);
-        }
-        let out = Tensor::<2>::stack::<3>(outs, 0).reshape([rows, self.dim]);
-        self.out_proj.forward(out)
+        let targets = if targets.dtype() == prefix.dtype() {
+            targets
+        } else {
+            targets.cast(FloatDType::from(prefix.dtype()))
+        };
+        let total_units = batch * units;
+        let prefix = prefix.reshape([total_units, self.rank, self.dim]);
+        let targets = targets.reshape([total_units, self.chunk_len, self.dim]);
+        let seq = if self.chunk_len > 1 {
+            let target_in = targets.narrow(1, 0, self.chunk_len - 1);
+            Tensor::cat(vec![prefix, target_in], 1)
+        } else {
+            prefix
+        };
+        let y = run_blocks_batched(&self.blocks, seq, &self.rope, 0);
+        // Position R-1 predicts x_0, ..., position R+C-2 predicts x_{C-1}.
+        let pred = y
+            .narrow(1, self.rank - 1, self.chunk_len)
+            .reshape([batch, rows, self.dim]);
+        self.out_proj.forward_3d(pred)
     }
 
     /// One autoregressive step: predict the next state from the prefix and the
@@ -242,6 +272,16 @@ impl DecoderLevel {
     pub fn forward_teacher(&self, prev_latents: Tensor<2>, targets: Tensor<2>) -> Tensor<2> {
         let prefix = self.converter.forward(prev_latents);
         self.local.forward_teacher(prefix, targets)
+    }
+
+    /// Batched teacher-forced reconstruction.
+    pub fn forward_teacher_batched(
+        &self,
+        prev_latents: Tensor<3>,
+        targets: Tensor<3>,
+    ) -> Tensor<3> {
+        let prefix = self.converter.forward_batched(prev_latents);
+        self.local.forward_teacher_batched(prefix, targets)
     }
 }
 

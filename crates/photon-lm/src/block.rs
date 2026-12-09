@@ -76,6 +76,27 @@ impl TransformerBlock {
         let ffn = self.ffn.forward(self.ffn_norm.forward(x.clone()));
         x.add(ffn)
     }
+
+    /// Apply the block to a batch `[batch, seq, dim]` (causal, uncached).
+    pub fn forward_batched(
+        &self,
+        x: Tensor<3>,
+        rope: &RotaryEmbedding,
+        rope_offset: usize,
+    ) -> Tensor<3> {
+        let x = x.to_device(&self.attn_norm.gamma.device());
+        let x = if x.dtype() == self.attn_norm.gamma.dtype() {
+            x
+        } else {
+            x.cast(FloatDType::from(self.attn_norm.gamma.dtype()))
+        };
+        let attn =
+            self.attn
+                .forward_batched(self.attn_norm.forward_3d(x.clone()), rope, rope_offset);
+        let x = x.add(attn);
+        let ffn = self.ffn.forward_3d(self.ffn_norm.forward_3d(x.clone()));
+        x.add(ffn)
+    }
 }
 
 /// Run a stack of blocks.
@@ -87,6 +108,20 @@ pub fn run_blocks(
 ) -> Tensor<2> {
     let mut caches = vec![KvCache::new(); blocks.len()];
     run_blocks_cached(blocks, x, rope, rope_offset, &mut caches)
+}
+
+/// Run a stack of blocks over a batch `[batch, seq, dim]`.
+pub fn run_blocks_batched(
+    blocks: &[TransformerBlock],
+    x: Tensor<3>,
+    rope: &RotaryEmbedding,
+    rope_offset: usize,
+) -> Tensor<3> {
+    let mut x = x;
+    for block in blocks {
+        x = block.forward_batched(x, rope, rope_offset);
+    }
+    x
 }
 
 /// Run a stack of blocks with one KV cache per block.

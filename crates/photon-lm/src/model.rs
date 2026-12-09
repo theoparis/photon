@@ -22,6 +22,19 @@ pub struct PhotonOutput {
     pub hierarchy: Hierarchy,
 }
 
+/// Outputs of a batched forward pass (`[B, T]`).
+#[derive(Debug)]
+pub struct BatchedPhotonOutput {
+    /// Reconstruction logits `[B, T, vocab]`.
+    pub reconstruction_logits: Tensor<3>,
+    /// `X̂^(l-1)` for `l = 1..=L`, finest first: `[B, M_{l-1}, D_{l-1}]`.
+    pub reconstructions: Vec<Tensor<3>>,
+    /// `X^(l)` for `l = 0..=L`: `[B, M_l, D_l]`.
+    pub encoder_states: Vec<Tensor<3>>,
+    /// Level bookkeeping for this sequence length.
+    pub hierarchy: Hierarchy,
+}
+
 /// The full hierarchical autoregressive model.
 #[derive(Debug, Clone)]
 pub struct Photon {
@@ -142,6 +155,67 @@ impl Photon {
                 .embed
                 .clone()
                 .select(0, tokens.to_device(&self.embed.device())),
+        }
+    }
+
+    /// Batched decoder-side token states `[B, T, D_0^dec]`.
+    pub fn decoder_token_states_batched(&self, tokens: Tensor<2, Int>) -> Tensor<3> {
+        let [batch, seq_len] = tokens.dims();
+        let flat = tokens.reshape([batch * seq_len]);
+        let states = self.decoder_token_states(flat);
+        let dim = states.dims()[1];
+        states.reshape([batch, seq_len, dim])
+    }
+
+    /// Run only the bottom-up encoder hierarchy on `[B, T]` token ids.
+    pub fn encode_batched(&self, tokens: Tensor<2, Int>) -> Vec<Tensor<3>> {
+        let [batch, seq_len] = tokens.dims();
+        Hierarchy::new(seq_len, &self.chunk_lens())
+            .unwrap_or_else(|err| panic!("cannot build hierarchy for {seq_len} tokens: {err}"));
+
+        let flat = tokens.reshape([batch * seq_len]);
+        let x0 = self
+            .embed
+            .clone()
+            .select(0, flat.to_device(&self.embed.device()))
+            .reshape([batch, seq_len, self.config.d_model]);
+        let mut encoder_states = vec![x0];
+        for (i, level) in self.encoder.iter().enumerate() {
+            let x = level.forward_batched(encoder_states[i].clone());
+            encoder_states.push(x);
+        }
+        encoder_states
+    }
+
+    /// Run the full encoder/decoder hierarchy on a batch of `[B, T]` token ids.
+    pub fn forward_batched(&self, tokens: Tensor<2, Int>) -> BatchedPhotonOutput {
+        let [_batch, seq_len] = tokens.dims();
+        let hierarchy = Hierarchy::new(seq_len, &self.chunk_lens())
+            .unwrap_or_else(|err| panic!("cannot build hierarchy for {seq_len} tokens: {err}"));
+
+        let encoder_states = self.encode_batched(tokens.clone());
+        let decoder_x0 = self.decoder_token_states_batched(tokens);
+        let levels = self.config.levels();
+        let mut x_hat = encoder_states[levels].clone();
+        let mut reconstructions = vec![None; levels];
+        for l in (1..=levels).rev() {
+            let units = hierarchy.units(l);
+            let prev = shift_right_batched(x_hat.clone(), &self.start_latents[l - 1], units);
+            let target = if l == 1 {
+                decoder_x0.clone()
+            } else {
+                encoder_states[l - 1].clone()
+            };
+            x_hat = self.decoder[l - 1].forward_teacher_batched(prev, target);
+            reconstructions[l - 1] = Some(x_hat.clone());
+        }
+
+        let reconstruction_logits = self.lm_head.forward_3d(x_hat);
+        BatchedPhotonOutput {
+            reconstruction_logits,
+            reconstructions: reconstructions.into_iter().map(Option::unwrap).collect(),
+            encoder_states,
+            hierarchy,
         }
     }
 
@@ -267,6 +341,24 @@ fn shift_right(x: Tensor<2>, start: &Tensor<1>, units: usize) -> Tensor<2> {
     }
     let rest = x.narrow(0, 0, units - 1);
     Tensor::cat(vec![start, rest], 0)
+}
+
+/// Batched version of [`shift_right`]: `[B, units, D] -> [B, units, D]`.
+fn shift_right_batched(x: Tensor<3>, start: &Tensor<1>, units: usize) -> Tensor<3> {
+    let [batch, x_units, dim] = x.dims();
+    assert_eq!(x_units, units);
+    let x = x.to_device(&start.device());
+    let x = if x.dtype() == start.dtype() {
+        x
+    } else {
+        x.cast(FloatDType::from(start.dtype()))
+    };
+    let start = start.clone().reshape([1, 1, dim]).repeat_dim(0, batch);
+    if units == 1 {
+        return start;
+    }
+    let rest = x.narrow(1, 0, units - 1);
+    Tensor::cat(vec![start, rest], 1)
 }
 
 #[cfg(test)]
@@ -476,5 +568,94 @@ mod tests {
                 "{dtype:?} loss {loss} vs f32 {f32_loss}"
             );
         }
+    }
+
+    #[test]
+    fn batched_forward_and_loss_match_unbatched() {
+        let device = device();
+        let model = Photon::new(PhotonConfig::tiny(), &device);
+        let seq_a = [1i32, 2, 3, 4, 5, 6, 7, 8];
+        let seq_b = [9i32, 10, 11, 12, 13, 14, 15, 16];
+
+        let out_a = model.forward(Tensor::<1, Int>::from_ints(seq_a, &device));
+        let out_b = model.forward(Tensor::<1, Int>::from_ints(seq_b, &device));
+
+        let batch_tokens = Tensor::<2, Int>::from_ints([seq_a, seq_b], &device);
+        let batched = model.forward_batched(batch_tokens.clone());
+        assert_eq!(batched.reconstruction_logits.dims(), [2, 8, 64]);
+
+        let got_a: Vec<f32> = batched
+            .reconstruction_logits
+            .clone()
+            .narrow(0, 0, 1)
+            .squeeze_dim::<2>(0)
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        let got_b: Vec<f32> = batched
+            .reconstruction_logits
+            .clone()
+            .narrow(0, 1, 1)
+            .squeeze_dim::<2>(0)
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        let exp_a: Vec<f32> = out_a
+            .reconstruction_logits
+            .clone()
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        let exp_b: Vec<f32> = out_b
+            .reconstruction_logits
+            .clone()
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+
+        for (label, got, exp) in [("batch 0", &got_a, &exp_a), ("batch 1", &got_b, &exp_b)] {
+            let max_diff = got
+                .iter()
+                .zip(exp)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-4, "{label} max diff {max_diff}");
+        }
+
+        let loss_a = crate::loss::photon_loss(
+            out_a.reconstruction_logits,
+            Tensor::<1, Int>::from_ints(seq_a, &device),
+            &out_a.reconstructions,
+            &out_a.encoder_states,
+            &out_a.hierarchy,
+            0.5,
+        )
+        .total
+        .into_scalar::<f32>();
+        let loss_b = crate::loss::photon_loss(
+            out_b.reconstruction_logits,
+            Tensor::<1, Int>::from_ints(seq_b, &device),
+            &out_b.reconstructions,
+            &out_b.encoder_states,
+            &out_b.hierarchy,
+            0.5,
+        )
+        .total
+        .into_scalar::<f32>();
+        let loss_batched = crate::loss::photon_loss_batched(
+            batched.reconstruction_logits,
+            batch_tokens,
+            &batched.reconstructions,
+            &batched.encoder_states,
+            &batched.hierarchy,
+            0.5,
+        )
+        .total
+        .into_scalar::<f32>();
+        let mean_unbatched = 0.5 * (loss_a + loss_b);
+        assert!(
+            (loss_batched - mean_unbatched).abs() < 1e-4,
+            "batched loss {loss_batched} vs mean {mean_unbatched}"
+        );
     }
 }

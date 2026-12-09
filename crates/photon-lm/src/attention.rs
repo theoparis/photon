@@ -294,6 +294,79 @@ impl MultiHeadAttention {
         };
         self.out.forward(merged)
     }
+
+    /// Batched causal self-attention over `[batch, seq, dim]` (no KV cache).
+    pub fn forward_batched(
+        &self,
+        x: Tensor<3>,
+        rope: &RotaryEmbedding,
+        rope_offset: usize,
+    ) -> Tensor<3> {
+        let device = x.device();
+        let [batch, seq, _dim] = x.dims();
+        let q_dim = self.q_dim();
+        let kv_dim = self.kv_dim();
+        let gate = self.gate.as_ref().map(|gate| gate.forward_3d(x.clone()));
+        let qkv = self.qkv.forward_3d(x);
+        let q = qkv.clone().narrow(2, 0, q_dim);
+        let k = qkv.clone().narrow(2, q_dim, kv_dim);
+        let v = qkv.narrow(2, q_dim + kv_dim, kv_dim);
+
+        let heads = self.heads;
+        let kv_heads = self.kv_heads;
+        let head_dim = self.head_dim;
+        let mut q = q.reshape([batch, seq, heads, head_dim]);
+        let mut k = k.reshape([batch, seq, kv_heads, head_dim]);
+        if let Some(norm) = &self.q_norm {
+            q = norm
+                .forward(q.reshape([batch * seq * heads, head_dim]))
+                .reshape([batch, seq, heads, head_dim]);
+        }
+        if let Some(norm) = &self.k_norm {
+            k = norm
+                .forward(k.reshape([batch * seq * kv_heads, head_dim]))
+                .reshape([batch, seq, kv_heads, head_dim]);
+        }
+        let q = rope.apply_batched(q.swap_dims(1, 2), rope_offset);
+        let k = rope.apply_batched(k.swap_dims(1, 2), rope_offset);
+        let v = v.reshape([batch, seq, kv_heads, head_dim]).swap_dims(1, 2);
+
+        let group = heads / kv_heads;
+        let (k, v) = if group == 1 {
+            (k, v)
+        } else {
+            let repeat = |t: Tensor<4>| {
+                t.reshape([batch, kv_heads, 1, seq, head_dim])
+                    .repeat_dim(2, group)
+                    .reshape([batch, heads, seq, head_dim])
+            };
+            (repeat(k), repeat(v))
+        };
+
+        let scale = (head_dim as f32).sqrt();
+        let val_dtype = FloatDType::from(v.dtype());
+        let scores = q.matmul(k.swap_dims(2, 3)).div_scalar(scale);
+        let scores = if scores.dtype() == DType::F32 {
+            scores
+        } else {
+            scores.cast(FloatDType::F32)
+        };
+        let mask = causal_mask_offset(seq, seq, 0, &device).unsqueeze_dim::<4>(0);
+        let scores = scores.add(mask);
+        let weights = activation::softmax(scores, 3);
+        let weights = if weights.dtype() == v.dtype() {
+            weights
+        } else {
+            weights.cast(val_dtype)
+        };
+        let context = weights.matmul(v);
+        let merged = context.swap_dims(1, 2).reshape([batch, seq, q_dim]);
+        let merged = match gate {
+            Some(gate) => merged.mul(activation::sigmoid(gate)),
+            None => merged,
+        };
+        self.out.forward_3d(merged)
+    }
 }
 
 #[cfg(test)]

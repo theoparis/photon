@@ -99,6 +99,56 @@ pub fn photon_loss(
     }
 }
 
+/// Batched version of [`photon_loss`] over `[B, T, vocab]` logits and `[B, T]` targets.
+pub fn photon_loss_batched(
+    logits: Tensor<3>,
+    targets: Tensor<2, Int>,
+    reconstructions: &[Tensor<3>],
+    encoder_states: &[Tensor<3>],
+    hierarchy: &Hierarchy,
+    beta: f64,
+) -> LossParts {
+    let [batch, seq_len, vocab] = logits.dims();
+    let token = token_cross_entropy(
+        logits.reshape([batch * seq_len, vocab]),
+        targets.reshape([batch * seq_len]),
+    );
+    let levels = hierarchy.levels();
+    assert_eq!(reconstructions.len(), levels);
+    assert!(
+        encoder_states.len() >= levels,
+        "need at least one encoder state per level"
+    );
+    let mut rec_total: Option<Tensor<1>> = None;
+    for l in 1..=levels {
+        let [rb, rm, rd] = reconstructions[l - 1].dims();
+        let [eb, em, ed] = encoder_states[l - 1].dims();
+        assert_eq!(
+            [rb, rm, rd],
+            [eb, em, ed],
+            "level {l}: batched reconstruction and encoder state shapes differ"
+        );
+        let distance = cosine_similarity(
+            reconstructions[l - 1].clone().reshape([rb * rm, rd]),
+            encoder_states[l - 1].clone().reshape([eb * em, ed]),
+        )
+        .mean()
+        .neg()
+        .add_scalar(1.0);
+        rec_total = Some(match rec_total {
+            None => distance,
+            Some(acc) => acc.add(distance),
+        });
+    }
+    let recursive = rec_total.expect("at least one level");
+    let total = token.clone().add(recursive.clone().mul_scalar(beta as f32));
+    LossParts {
+        token,
+        recursive,
+        total,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

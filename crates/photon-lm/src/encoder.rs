@@ -4,7 +4,7 @@ use burn_tensor::{Device, FloatDType, Tensor};
 
 use crate::{
     attention::KvCache,
-    block::{TransformerBlock, run_blocks, run_blocks_cached},
+    block::{TransformerBlock, run_blocks, run_blocks_batched, run_blocks_cached},
     config::{ChunkerKind, LevelConfig},
     layers::{Linear, RmsNorm, RotaryEmbedding},
 };
@@ -44,6 +44,16 @@ impl Chunker {
             }
             Chunker::Linear { linear, norm } => linear.forward(norm.forward(x)),
         }
+    }
+
+    /// Apply the chunker to `[batch, units * chunk_len, in_dim]`, returning
+    /// `[batch, units, out_dim]`.
+    pub fn forward_batched(&self, x: Tensor<3>, chunk_len: usize, out_dim: usize) -> Tensor<3> {
+        let [batch, rows, in_dim] = x.dims();
+        assert_eq!(rows % chunk_len, 0, "sequence not divisible by chunk_len");
+        let chunks = rows / chunk_len;
+        self.forward(x.reshape([batch * rows, in_dim]), chunk_len, out_dim)
+            .reshape([batch, chunks, out_dim])
     }
 }
 
@@ -141,6 +151,14 @@ impl EncoderLevel {
     pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
         let x = self.chunker.forward(x, self.chunk_len, self.out_dim);
         run_blocks(&self.blocks, x, &self.rope, 0)
+    }
+
+    /// Compress `[batch, M_{l-1}, D_{l-1}]` into `[batch, M_l, D_l]`.
+    pub fn forward_batched(&self, x: Tensor<3>) -> Tensor<3> {
+        let x = self
+            .chunker
+            .forward_batched(x, self.chunk_len, self.out_dim);
+        run_blocks_batched(&self.blocks, x, &self.rope, 0)
     }
 
     /// Fresh KV caches for the context encoder.
