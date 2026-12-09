@@ -53,6 +53,7 @@ impl TransformerBlock {
         rope_offset: usize,
         cache: &mut KvCache,
     ) -> Tensor<2> {
+        let x = x.to_device(&self.attn_norm.gamma.device());
         let attn =
             self.attn
                 .forward_cached(self.attn_norm.forward(x.clone()), rope, rope_offset, cache);

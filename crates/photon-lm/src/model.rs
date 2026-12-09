@@ -118,8 +118,11 @@ impl Photon {
     /// Decoder-side token states `[T, D_0^dec]`.
     pub fn decoder_token_states(&self, tokens: Tensor<1, Int>) -> Tensor<2> {
         match &self.decoder_embed {
-            Some(embed) => embed.clone().select(0, tokens),
-            None => self.embed.clone().select(0, tokens),
+            Some(embed) => embed.clone().select(0, tokens.to_device(&embed.device())),
+            None => self
+                .embed
+                .clone()
+                .select(0, tokens.to_device(&self.embed.device())),
         }
     }
 
@@ -143,7 +146,10 @@ impl Photon {
         let hierarchy = Hierarchy::new(seq_len, &self.chunk_lens())
             .unwrap_or_else(|err| panic!("cannot build hierarchy for {seq_len} tokens: {err}"));
 
-        let x0 = self.embed.clone().select(0, tokens.clone());
+        let x0 = self
+            .embed
+            .clone()
+            .select(0, tokens.clone().to_device(&self.embed.device()));
         let decoder_x0 = self.decoder_token_states(tokens);
         let mut encoder_states = vec![x0];
         for (i, level) in self.encoder.iter().enumerate() {
@@ -219,6 +225,7 @@ impl Photon {
 /// Shift a level-`l` stream right by one, prepending the learned start latent.
 fn shift_right(x: Tensor<2>, start: &Tensor<1>, units: usize) -> Tensor<2> {
     assert_eq!(x.dims()[0], units);
+    let x = x.to_device(&start.device());
     let start = start.clone().unsqueeze_dim::<2>(0);
     if units == 1 {
         return start;

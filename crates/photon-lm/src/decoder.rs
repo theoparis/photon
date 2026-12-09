@@ -120,6 +120,7 @@ impl LocalContextDecoder {
         assert_eq!(target_dim, self.dim);
         assert_eq!(rows, units * self.chunk_len);
 
+        let targets = targets.to_device(&prefix.device());
         let targets = targets.reshape([units, self.chunk_len, self.dim]);
         let mut outs = Vec::with_capacity(units);
         for g in 0..units {
@@ -145,7 +146,7 @@ impl LocalContextDecoder {
         let seq = if decoded.is_empty() {
             prefix.clone()
         } else {
-            let past = Tensor::stack(decoded.to_vec(), 0);
+            let past = Tensor::stack(decoded.to_vec(), 0).to_device(&prefix.device());
             Tensor::cat(vec![prefix.clone(), past], 0)
         };
         let last = seq.dims()[0] - 1;

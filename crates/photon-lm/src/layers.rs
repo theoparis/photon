@@ -29,6 +29,7 @@ impl Linear {
 
     /// Apply to a rank-2 tensor.
     pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
+        let x = x.to_device(&self.weight.device());
         let bias = self.bias.clone().unsqueeze_dim::<2>(0);
         x.matmul(self.weight.clone()).add(bias)
     }
@@ -52,6 +53,7 @@ impl RmsNorm {
 
     /// Normalize a rank-2 tensor.
     pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
+        let x = x.to_device(&self.gamma.device());
         let mean_sq = x.clone().powf_scalar(2.0).mean_dim(1);
         let denom = mean_sq.add_scalar(self.eps).sqrt();
         let normed = x.div(denom);

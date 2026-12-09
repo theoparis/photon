@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     block::TransformerBlock,
     config::{ConfigError, PhotonConfig},
-    encoder::Chunker,
+    decoder::DecoderLevel,
+    encoder::{Chunker, EncoderLevel},
+    layers::Linear,
     model::Photon,
 };
 
@@ -195,6 +197,35 @@ fn get_optional<const D: usize>(
     } else {
         Ok(None)
     }
+}
+
+fn take_tensor<const D: usize>(
+    map: &mut BTreeMap<String, TensorEntry>,
+    name: &str,
+    expected: [usize; D],
+    device: &Device,
+) -> Result<Tensor<D>, BundleError> {
+    let entry = map
+        .remove(name)
+        .ok_or_else(|| BundleError::Missing(name.to_string()))?;
+    if entry.shape != expected {
+        return Err(BundleError::Shape {
+            name: name.to_string(),
+            expected: expected.to_vec(),
+            actual: entry.shape,
+        });
+    }
+    if entry.numel() != entry.data.len() {
+        return Err(BundleError::Shape {
+            name: name.to_string(),
+            expected: entry.shape.clone(),
+            actual: vec![entry.data.len()],
+        });
+    }
+    Ok(Tensor::<D>::from_data(
+        TensorData::new(entry.data, expected),
+        device,
+    ))
 }
 
 fn put_block(map: &mut BTreeMap<String, TensorEntry>, prefix: &str, block: &TransformerBlock) {
@@ -551,6 +582,168 @@ impl Photon {
             }
         }
         Ok(model)
+    }
+    /// Build a model from a bundle, placing each tensor on the device `place`
+    /// returns for its canonical name, consuming the bundle as it goes.
+    ///
+    /// Every tensor must be present. Place each component (a block, a level)
+    /// on one device: forward moves activations between components only.
+    pub fn from_bundle_placed(
+        mut bundle: PhotonBundle,
+        place: &dyn Fn(&str) -> Device,
+    ) -> Result<Self, BundleError> {
+        bundle.config.validate()?;
+        let config = bundle.config.clone();
+        let map = &mut bundle.tensors;
+        let levels = config.levels();
+        let decoder_d_model = config.decoder_d_model();
+
+        let embed = take_tensor(
+            map,
+            names::TOKEN_EMBED,
+            [config.vocab, config.d_model],
+            &place(names::TOKEN_EMBED),
+        )?;
+        let decoder_embed =
+            if decoder_d_model != config.d_model || map.contains_key(names::DECODER_TOKEN_EMBED) {
+                Some(take_tensor(
+                    map,
+                    names::DECODER_TOKEN_EMBED,
+                    [config.vocab, decoder_d_model],
+                    &place(names::DECODER_TOKEN_EMBED),
+                )?)
+            } else {
+                None
+            };
+        let lm_head = Linear::from_parts(
+            take_tensor(
+                map,
+                names::LM_HEAD_WEIGHT,
+                [decoder_d_model, config.vocab],
+                &place(names::LM_HEAD_WEIGHT),
+            )?,
+            take_tensor(
+                map,
+                names::LM_HEAD_BIAS,
+                [config.vocab],
+                &place(names::LM_HEAD_BIAS),
+            )?,
+        );
+
+        let mut encoder = Vec::with_capacity(levels);
+        let mut decoder = Vec::with_capacity(levels);
+        let mut start_latents = Vec::with_capacity(levels);
+        for l in 1..=levels {
+            let prev = config.input_hidden(l);
+            let dec_prev = config.decoder_input_hidden(l);
+            let cfg = config.levels[l - 1].clone();
+
+            start_latents.push(take_tensor(
+                map,
+                &names::start(l),
+                [cfg.hidden],
+                &place(&names::start(l)),
+            )?);
+
+            let enc_dev = place(&names::enc_chunker_weight(l));
+            let max_units = config.max_seq_len / config.cumulative_chunk(l - 1);
+            let mut enc = EncoderLevel::new(&cfg, prev, max_units, config.norm_eps, &enc_dev);
+            if let Chunker::Linear { linear, norm } = &mut enc.chunker {
+                linear.weight = take_tensor(
+                    map,
+                    &names::enc_chunker_weight(l),
+                    [cfg.chunk_len * prev, cfg.hidden],
+                    &place(&names::enc_chunker_weight(l)),
+                )?;
+                linear.bias = take_tensor(
+                    map,
+                    &names::enc_chunker_bias(l),
+                    [cfg.hidden],
+                    &place(&names::enc_chunker_bias(l)),
+                )?;
+                norm.gamma = take_tensor(
+                    map,
+                    &names::enc_chunker_norm(l),
+                    [cfg.chunk_len * prev],
+                    &place(&names::enc_chunker_norm(l)),
+                )?;
+            }
+            for b in 0..enc.blocks.len() {
+                let prefix = names::block(l, "enc", b);
+                let block_dev = place(&format!("{prefix}.attn_norm.gamma"));
+                enc.blocks[b] = load_block(
+                    map,
+                    &prefix,
+                    cfg.hidden,
+                    cfg.ffn_hidden(),
+                    cfg.heads,
+                    cfg.kv_heads(),
+                    cfg.head_dim_for(cfg.hidden),
+                    cfg.qk_norm,
+                    cfg.attn_gate,
+                    config.norm_eps,
+                    &block_dev,
+                )?;
+            }
+            encoder.push(enc);
+
+            let dec_dev = place(&names::dec_converter_weight(l));
+            let max_seq = cfg.converter_rank + cfg.chunk_len - 1;
+            let mut dec = DecoderLevel::new(&cfg, dec_prev, max_seq, config.norm_eps, &dec_dev);
+            dec.converter.linear.weight = take_tensor(
+                map,
+                &names::dec_converter_weight(l),
+                [cfg.hidden, cfg.converter_rank * dec_prev],
+                &place(&names::dec_converter_weight(l)),
+            )?;
+            dec.converter.linear.bias = take_tensor(
+                map,
+                &names::dec_converter_bias(l),
+                [cfg.converter_rank * dec_prev],
+                &place(&names::dec_converter_bias(l)),
+            )?;
+            for b in 0..dec.local.blocks.len() {
+                let prefix = names::block(l, "dec", b);
+                let block_dev = place(&format!("{prefix}.attn_norm.gamma"));
+                dec.local.blocks[b] = load_block(
+                    map,
+                    &prefix,
+                    dec_prev,
+                    cfg.decoder_ffn_hidden(dec_prev),
+                    cfg.heads,
+                    cfg.kv_heads(),
+                    cfg.head_dim_for(dec_prev),
+                    cfg.qk_norm,
+                    cfg.attn_gate,
+                    config.norm_eps,
+                    &block_dev,
+                )?;
+            }
+            dec.local.out_proj.weight = take_tensor(
+                map,
+                &names::dec_out_proj_weight(l),
+                [dec_prev, dec_prev],
+                &place(&names::dec_out_proj_weight(l)),
+            )?;
+            dec.local.out_proj.bias = take_tensor(
+                map,
+                &names::dec_out_proj_bias(l),
+                [dec_prev],
+                &place(&names::dec_out_proj_bias(l)),
+            )?;
+            decoder.push(dec);
+        }
+
+        Ok(Self {
+            config,
+            device: place(names::TOKEN_EMBED),
+            embed,
+            decoder_embed,
+            encoder,
+            decoder,
+            lm_head,
+            start_latents,
+        })
     }
 }
 
