@@ -326,6 +326,17 @@ impl Photon {
             .eagle_in
             .as_ref()
             .expect("eagle_project_input requires config.eagle_hidden_dim");
+        let dt = proj.weight.dtype();
+        let embed = if embed.dtype() == dt {
+            embed
+        } else {
+            embed.cast(burn_tensor::FloatDType::from(dt))
+        };
+        let h_prev = if h_prev.dtype() == dt {
+            h_prev
+        } else {
+            h_prev.cast(burn_tensor::FloatDType::from(dt))
+        };
         let cat = Tensor::cat(vec![embed, h_prev], 1);
         proj.forward(cat)
     }
@@ -337,6 +348,17 @@ impl Photon {
             .eagle_in
             .as_ref()
             .expect("eagle_project_input_batched requires config.eagle_hidden_dim");
+        let dt = proj.weight.dtype();
+        let embed = if embed.dtype() == dt {
+            embed
+        } else {
+            embed.cast(burn_tensor::FloatDType::from(dt))
+        };
+        let h_prev = if h_prev.dtype() == dt {
+            h_prev
+        } else {
+            h_prev.cast(burn_tensor::FloatDType::from(dt))
+        };
         let cat = Tensor::cat(vec![embed, h_prev], 2);
         proj.forward_3d(cat)
     }
