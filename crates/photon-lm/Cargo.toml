@@ -20,7 +20,7 @@ serde_json = { workspace = true }
 # Pure-Rust CPU reference by default; CubeCL runtimes are opt-in.
 default = ["flex"]
 cpu = ["burn-tensor/cpu"]
-flex = ["burn-tensor/flex"]
+flex = ["burn-tensor/flex", "burn-tensor/simd", "burn-tensor/rayon"]
 cuda = ["burn-tensor/cuda"]
 wgpu = ["burn-tensor/wgpu"]
 autodiff = ["burn-tensor/autodiff"]
