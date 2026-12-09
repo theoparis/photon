@@ -220,7 +220,10 @@ impl TopKTeacherShard {
         ensure!(self.ids.len() == self.seq_len * self.top_k);
         ensure!(self.logits.len() == self.seq_len * self.top_k);
         ensure!(self.hidden_bf16.len() == self.seq_len * self.hidden_dim);
-        let mut f = File::create(path).with_context(|| format!("creating {}", path.display()))?;
+        let mut f = std::io::BufWriter::with_capacity(
+            4 * 1024 * 1024,
+            File::create(path).with_context(|| format!("creating {}", path.display()))?,
+        );
         if self.hidden_dim > 0 {
             f.write_all(KLOGITS2_MAGIC)?;
             f.write_all(&(self.seq_len as u64).to_le_bytes())?;
