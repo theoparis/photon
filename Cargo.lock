@@ -3790,6 +3790,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "photon-distill"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "memmap2",
+ "photon-lm",
+ "serde_json",
+]
+
+[[package]]
 name = "photon-lm"
 version = "0.1.0"
 dependencies = [
