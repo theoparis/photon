@@ -213,6 +213,7 @@ pub fn config_from_gguf(gguf: &Gguf) -> anyhow::Result<PhotonConfig> {
         vocab: gguf.meta_usize(schema::VOCAB)?,
         d_model: gguf.meta_usize(schema::D_MODEL)?,
         decoder_d_model: gguf.meta_usize(schema::DECODER_D_MODEL).ok(),
+        cond_dim: None,
         max_seq_len: gguf.meta_usize(schema::MAX_SEQ_LEN)?,
         levels,
         recursive_weight: gguf.meta_f64(schema::RECURSIVE_WEIGHT)?,

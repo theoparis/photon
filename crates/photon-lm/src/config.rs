@@ -152,6 +152,12 @@ pub struct PhotonConfig {
     /// paper's separate "Embedder"); defaults to `d_model`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decoder_d_model: Option<usize>,
+    /// Optional external conditioning hidden width (e.g. base-model hidden
+    /// state for EAGLE/MTP-style speculative drafter adapters). When set, a
+    /// learned `cond_proj: Linear(cond_dim -> d_model)` is added to token
+    /// embeddings at encoder input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cond_dim: Option<usize>,
     /// Longest supported token sequence.
     pub max_seq_len: usize,
     /// Levels, bottom (level 1) first.
@@ -170,6 +176,7 @@ impl PhotonConfig {
             vocab,
             d_model,
             decoder_d_model: None,
+            cond_dim: None,
             max_seq_len,
             levels,
             recursive_weight: 0.0,
@@ -240,6 +247,9 @@ impl PhotonConfig {
         }
         if self.decoder_d_model() == 0 {
             return Err(ConfigError::new("decoder_d_model must be non-zero"));
+        }
+        if matches!(self.cond_dim, Some(0)) {
+            return Err(ConfigError::new("cond_dim must be non-zero when set"));
         }
         if self.levels.is_empty() {
             return Err(ConfigError::new("at least one level is required"));

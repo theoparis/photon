@@ -45,6 +45,9 @@ pub struct Photon {
     /// Decoder token embedding `[vocab, D_0^dec]` when the decoder width
     /// differs from the encoder's; otherwise the decoder reuses `embed`.
     pub decoder_embed: Option<Tensor<2>>,
+    /// Optional external hidden-state projection `[cond_dim, D_0]` added to
+    /// encoder token embeddings when `config.cond_dim` is set.
+    pub cond_proj: Option<Linear>,
     /// Encoder levels, level 1 first.
     pub encoder: Vec<EncoderLevel>,
     /// Decoder levels, level 1 first.
@@ -78,6 +81,9 @@ impl Photon {
                 device,
             )
         });
+        let cond_proj = config
+            .cond_dim
+            .map(|cond_dim| Linear::new(cond_dim, config.d_model, device));
         let encoder = (1..=levels)
             .map(|l| {
                 let max_units = config.max_seq_len / config.cumulative_chunk(l - 1);
@@ -116,6 +122,7 @@ impl Photon {
             device: device.clone(),
             embed,
             decoder_embed,
+            cond_proj,
             encoder,
             decoder,
             lm_head,
@@ -131,6 +138,7 @@ impl Photon {
             device: self.device,
             embed: self.embed.cast(dtype),
             decoder_embed: self.decoder_embed.map(|e| e.cast(dtype)),
+            cond_proj: self.cond_proj.map(|p| p.cast(dtype)),
             encoder: self.encoder.into_iter().map(|e| e.cast(dtype)).collect(),
             decoder: self.decoder.into_iter().map(|d| d.cast(dtype)).collect(),
             lm_head: self.lm_head.cast(dtype),
@@ -169,16 +177,36 @@ impl Photon {
 
     /// Run only the bottom-up encoder hierarchy on `[B, T]` token ids.
     pub fn encode_batched(&self, tokens: Tensor<2, Int>) -> Vec<Tensor<3>> {
+        self.encode_batched_with_cond(tokens, None)
+    }
+
+    /// Run only the bottom-up encoder hierarchy on `[B, T]` token ids with
+    /// optional external conditioning states `[B, T, cond_dim]`.
+    pub fn encode_batched_with_cond(
+        &self,
+        tokens: Tensor<2, Int>,
+        cond: Option<Tensor<3>>,
+    ) -> Vec<Tensor<3>> {
         let [batch, seq_len] = tokens.dims();
         Hierarchy::new(seq_len, &self.chunk_lens())
             .unwrap_or_else(|err| panic!("cannot build hierarchy for {seq_len} tokens: {err}"));
 
         let flat = tokens.reshape([batch * seq_len]);
-        let x0 = self
+        let mut x0 = self
             .embed
             .clone()
             .select(0, flat.to_device(&self.embed.device()))
             .reshape([batch, seq_len, self.config.d_model]);
+        if let (Some(proj), Some(h)) = (&self.cond_proj, cond) {
+            let projected = proj.forward_3d(h);
+            let target_dev = x0.device();
+            let projected = if projected.device() == target_dev {
+                projected
+            } else {
+                projected.to_device(&target_dev)
+            };
+            x0 = x0.add(projected);
+        }
         let mut encoder_states = vec![x0];
         for (i, level) in self.encoder.iter().enumerate() {
             let x = level.forward_batched(encoder_states[i].clone());
@@ -189,11 +217,21 @@ impl Photon {
 
     /// Run the full encoder/decoder hierarchy on a batch of `[B, T]` token ids.
     pub fn forward_batched(&self, tokens: Tensor<2, Int>) -> BatchedPhotonOutput {
+        self.forward_batched_with_cond(tokens, None)
+    }
+
+    /// Run the full encoder/decoder hierarchy on `[B, T]` token ids with
+    /// optional external conditioning states `[B, T, cond_dim]`.
+    pub fn forward_batched_with_cond(
+        &self,
+        tokens: Tensor<2, Int>,
+        cond: Option<Tensor<3>>,
+    ) -> BatchedPhotonOutput {
         let [_batch, seq_len] = tokens.dims();
         let hierarchy = Hierarchy::new(seq_len, &self.chunk_lens())
             .unwrap_or_else(|err| panic!("cannot build hierarchy for {seq_len} tokens: {err}"));
 
-        let encoder_states = self.encode_batched(tokens.clone());
+        let encoder_states = self.encode_batched_with_cond(tokens.clone(), cond);
         let decoder_x0 = self.decoder_token_states_batched(tokens);
         let levels = self.config.levels();
         let mut x_hat = encoder_states[levels].clone();
@@ -237,14 +275,34 @@ impl Photon {
     /// Run only the bottom-up encoder hierarchy on `[T]` token ids, returning
     /// `X^(l)` for `l = 0..=L` without running the decoder or `lm_head`.
     pub fn encode(&self, tokens: Tensor<1, Int>) -> Vec<Tensor<2>> {
+        self.encode_with_cond(tokens, None)
+    }
+
+    /// Run only the bottom-up encoder hierarchy on `[T]` token ids with
+    /// optional external conditioning states `[T, cond_dim]`.
+    pub fn encode_with_cond(
+        &self,
+        tokens: Tensor<1, Int>,
+        cond: Option<Tensor<2>>,
+    ) -> Vec<Tensor<2>> {
         let seq_len = tokens.dims()[0];
         Hierarchy::new(seq_len, &self.chunk_lens())
             .unwrap_or_else(|err| panic!("cannot build hierarchy for {seq_len} tokens: {err}"));
 
-        let x0 = self
+        let mut x0 = self
             .embed
             .clone()
             .select(0, tokens.to_device(&self.embed.device()));
+        if let (Some(proj), Some(h)) = (&self.cond_proj, cond) {
+            let projected = proj.forward(h);
+            let target_dev = x0.device();
+            let projected = if projected.device() == target_dev {
+                projected
+            } else {
+                projected.to_device(&target_dev)
+            };
+            x0 = x0.add(projected);
+        }
         let mut encoder_states = vec![x0];
         for (i, level) in self.encoder.iter().enumerate() {
             let x = level.forward(encoder_states[i].clone());
@@ -657,5 +715,47 @@ mod tests {
             (loss_batched - mean_unbatched).abs() < 1e-4,
             "batched loss {loss_batched} vs mean {mean_unbatched}"
         );
+    }
+
+    #[test]
+    fn cond_proj_round_trips_and_conditions_encoder() {
+        let device = device();
+        let mut config = PhotonConfig::tiny();
+        config.cond_dim = Some(12);
+        config.validate().unwrap();
+        let model = Photon::new(config, &device);
+        assert!(model.cond_proj.is_some());
+
+        let bundle = model.to_bundle();
+        let back = Photon::from_bundle(&bundle, &device).unwrap();
+        assert_eq!(back.to_bundle(), bundle);
+        let placed =
+            Photon::from_bundle_placed_dtype(bundle.clone(), &|_| device.clone(), FloatDType::BF16)
+                .unwrap();
+        assert!(placed.cond_proj.is_some());
+
+        let prompt = tokens(8, 64, &device);
+        let cond = Tensor::<2>::ones([8, 12], &device);
+        let enc_plain = model.encode(prompt.clone());
+        let enc_cond = model.encode_with_cond(prompt.clone(), Some(cond.clone()));
+        let plain_v: Vec<f32> = enc_plain[0].clone().into_data().try_to_vec().unwrap();
+        let cond_v: Vec<f32> = enc_cond[0].clone().into_data().try_to_vec().unwrap();
+        assert_ne!(plain_v, cond_v);
+
+        let batch_tok = prompt.unsqueeze_dim::<2>(0);
+        let batch_cond = cond.unsqueeze_dim::<3>(0);
+        let out_plain = model.forward_batched(batch_tok.clone());
+        let out_cond = model.forward_batched_with_cond(batch_tok, Some(batch_cond));
+        let lp: Vec<f32> = out_plain
+            .reconstruction_logits
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        let lc: Vec<f32> = out_cond
+            .reconstruction_logits
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        assert_ne!(lp, lc);
     }
 }

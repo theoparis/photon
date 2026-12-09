@@ -25,6 +25,10 @@ pub mod names {
     pub const TOKEN_EMBED: &str = "token_embd.weight";
     /// `[vocab, D_0^dec]` decoder token embedding when the widths differ.
     pub const DECODER_TOKEN_EMBED: &str = "decoder_token_embd.weight";
+    /// `[cond_dim, D_0]` external hidden-state conditioning projection weight.
+    pub const COND_PROJ_WEIGHT: &str = "cond_proj.weight";
+    /// `[D_0]` external hidden-state conditioning projection bias.
+    pub const COND_PROJ_BIAS: &str = "cond_proj.bias";
     /// `[D_0, vocab]` output projection.
     pub const LM_HEAD_WEIGHT: &str = "lm_head.weight";
     /// `[vocab]` output bias.
@@ -543,6 +547,18 @@ impl Photon {
                 decoder_embed,
             );
         }
+        if let Some(cond_proj) = &self.cond_proj {
+            put(
+                &mut tensors,
+                names::COND_PROJ_WEIGHT.to_string(),
+                &cond_proj.weight,
+            );
+            put(
+                &mut tensors,
+                names::COND_PROJ_BIAS.to_string(),
+                &cond_proj.bias,
+            );
+        }
         put(
             &mut tensors,
             names::LM_HEAD_WEIGHT.to_string(),
@@ -635,6 +651,27 @@ impl Photon {
             model.decoder_embed = Some(v);
         } else if strict && decoder_d_model != bundle.config.d_model {
             return Err(BundleError::Missing(names::DECODER_TOKEN_EMBED.into()));
+        }
+        if let Some(cond_dim) = bundle.config.cond_dim {
+            let w = get_optional(
+                map,
+                names::COND_PROJ_WEIGHT,
+                [cond_dim, bundle.config.d_model],
+                device,
+            )?;
+            let b = get_optional(map, names::COND_PROJ_BIAS, [bundle.config.d_model], device)?;
+            match (w, b) {
+                (Some(weight), Some(bias)) => {
+                    model.cond_proj = Some(Linear::from_parts(weight, bias));
+                }
+                (None, _) if strict => {
+                    return Err(BundleError::Missing(names::COND_PROJ_WEIGHT.into()));
+                }
+                (_, None) if strict => {
+                    return Err(BundleError::Missing(names::COND_PROJ_BIAS.into()));
+                }
+                _ => {}
+            }
         }
         let head_w = [decoder_d_model, bundle.config.vocab];
         if let Some(v) = get_optional(map, names::LM_HEAD_WEIGHT, head_w, device)? {
@@ -809,6 +846,26 @@ impl Photon {
             } else {
                 None
             };
+        let cond_proj = if let Some(cond_dim) = config.cond_dim {
+            Some(Linear::from_parts(
+                take_tensor(
+                    map,
+                    names::COND_PROJ_WEIGHT,
+                    [cond_dim, config.d_model],
+                    &place(names::COND_PROJ_WEIGHT),
+                    dtype,
+                )?,
+                take_tensor(
+                    map,
+                    names::COND_PROJ_BIAS,
+                    [config.d_model],
+                    &place(names::COND_PROJ_BIAS),
+                    dtype,
+                )?,
+            ))
+        } else {
+            None
+        };
         let lm_head = Linear::from_parts(
             take_tensor(
                 map,
@@ -947,6 +1004,7 @@ impl Photon {
             device: place(names::TOKEN_EMBED),
             embed,
             decoder_embed,
+            cond_proj,
             encoder,
             decoder,
             lm_head,
