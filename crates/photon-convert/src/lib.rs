@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, bail, ensure};
-use model_loader::{Gguf, Value};
+use lm_loader::{Gguf, Value};
 use photon_lm::{
     LevelConfig, PhotonConfig,
     bundle::{PhotonBundle, TensorEntry, names},
@@ -954,7 +954,7 @@ fn map_qwen_block(
     Ok(())
 }
 
-fn tensor_entry(gguf: &Gguf, info: &model_loader::TensorInfo) -> anyhow::Result<TensorEntry> {
+fn tensor_entry(gguf: &Gguf, info: &lm_loader::TensorInfo) -> anyhow::Result<TensorEntry> {
     let data = gguf
         .dequant_tensor(info)
         .with_context(|| format!("dequantizing tensor {}", info.name))?;

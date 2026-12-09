@@ -31,7 +31,6 @@ docs/design.md        architecture notes, decisions and milestones
 docs/experiments.md   incidental experiments and their measurements
 docs/paper-fidelity.md comparison with an independent paper verification
 docs/photon2-review.md review of the IPC-PHOTON cache engine
-crates/model-loader   vendored GGUF/GGML loader (MIT, from burn-vllm)
 crates/photon-lm    config, chunking, encoder/decoder, losses, generation, bundles
 crates/photon-cli     tiny demo binary
 crates/photon-convert GGUF -> PHOTON bundle converter
@@ -93,6 +92,6 @@ This workspace is licensed under either of:
 
 at your option.
 
-`crates/model-loader` is vendored from
-[burn-vllm](https://github.com/theoparis/burn-vllm) under the MIT license; its
-license and provenance are recorded in that directory.
+`model-loader` comes from
+[burn-vllm](https://github.com/theoparis/burn-vllm) under the MIT license,
+consumed by path dependency until it is published to crates.io.

@@ -1,6 +1,5 @@
 [workspace]
 members = [
-    "crates/model-loader",
     "crates/photon-lm",
     "crates/photon-cli",
     "crates/photon-convert",
@@ -17,8 +16,9 @@ rust-version = "1.95"
 # Latest Burn 0.23 pre-release line (matches the CubeCL stack used by
 # ../burn-vllm while staying coherent within our own workspace).
 burn-tensor = { version = "=0.23.0-pre.3", default-features = false }
-# Backend-neutral GGUF loader, vendored from burn-vllm under MIT.
-model-loader = { path = "crates/model-loader" }
+# Backend-neutral GGUF loader from the sibling burn-vllm checkout (MIT),
+# to be switched to a crates.io version once model-loader is published.
+lm-loader = { path = "../burn-vllm/crates/model-loader" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

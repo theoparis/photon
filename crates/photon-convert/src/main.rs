@@ -1,5 +1,5 @@
 use anyhow::Result;
-use model_loader::Gguf;
+use lm_loader::Gguf;
 use photon_convert::{GgufSummary, bundle_from_json, bundle_summary, convert_gguf};
 use photon_lm::bundle::PhotonBundle;
 

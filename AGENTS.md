@@ -23,10 +23,11 @@ faithful conversion; do not describe it as quality-preserving.
 - `Cargo.lock` is committed. Do not drop it or regenerate it for unrelated
   reasons.
 - Do not bump versions or publish without the user's go-ahead.
-- Keep the workspace standalone. A fresh clone must build without a sibling
-  `burn-vllm` checkout; the GGUF loader is vendored in `crates/model-loader`.
-- `crates/model-loader` is MIT-licensed third-party code. Keep its `LICENSE`
-  and provenance `README.md`, and keep local changes minimal.
+- `model-loader` lives in the sibling `burn-vllm` checkout and is consumed
+  by path until it is published to crates.io; a fresh clone needs that
+  checkout (or the published crate) to build `photon-convert`.
+- Keep local changes to `model-loader` minimal; it is MIT-licensed code
+  owned by burn-vllm (its `LICENSE` lives there now).
 - Agent-assisted commits end with `Assisted-by: <agent>:<model>` naming the
   agent that did the work. Never add `Co-Authored-By` or `Signed-off-by`; the
   sign-off is the human's.
@@ -60,7 +61,7 @@ faithful conversion; do not describe it as quality-preserving.
 - Declare every external or in-tree dependency once in root
   `[workspace.dependencies]`. Crates use `name.workspace = true` and add only
   `optional` or `features`, never their own version, path or git source.
-  Vendored `crates/model-loader` is the exception: it keeps its own manifest.
+  The `model-loader` path dependency above is the exception: it keeps its own manifest.
 - Prefer the existing Burn/CubeCL stack over adding a second tensor or math
   dependency.
 
@@ -99,5 +100,5 @@ faithful conversion; do not describe it as quality-preserving.
   HierGen senses; `Recursive` is RecGen.
 - The Qwen warm start is a parked experiment (`docs/experiments.md`), not a
   conversion path. It is not a replacement for training or distillation.
-- `crates/model-loader` is vendored from burn-vllm under MIT. Do not add its
-  architecture-specific `models` module back without a reason.
+- `model-loader` is burn-vllm's MIT GGUF loader, consumed by path until
+  published; its architecture-specific `models` module comes with it.

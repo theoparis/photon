@@ -25,7 +25,7 @@ In scope for the draft:
 - the recursive consistency loss,
 - HierGen and RecGen generation schedules,
 - shape/causality/consistency tests,
-- a GGUF import path using the vendored `crates/model-loader`.
+- a GGUF import path using the `model-loader` crate from burn-vllm.
 
 Not in scope yet: large-scale training, tokenizer, serving, quantization,
 multi-query batching, performance tuning.
@@ -267,10 +267,11 @@ stays at the tensor level so the semantics are testable first.
 
 ## 8. GGUF converter
 
-`crates/model-loader` is a backend-neutral mmap GGUF v2/v3 loader with GGML
+`model-loader` (from the sibling `burn-vllm` checkout, by path dependency
+until published) is a backend-neutral mmap GGUF v2/v3 loader with GGML
 block-layout validation and f32 dequantization (`Gguf`, `TensorInfo`,
-`TensorSession`), vendored from `burn-vllm` under MIT. It has no Burn
-dependency, so `photon-convert` reuses it directly.
+`TensorSession`), under MIT. It has no Burn dependency, so
+`photon-convert` reuses it directly.
 
 Implemented:
 

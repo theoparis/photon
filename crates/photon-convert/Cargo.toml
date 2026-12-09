@@ -1,6 +1,6 @@
 [package]
 name = "photon-convert"
-description = "Tiny GGUF -> PHOTON bundle converter built on the vendored model-loader"
+description = "Tiny GGUF -> PHOTON bundle converter built on model-loader"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 photon-lm = { path = "../photon-lm" }
-model-loader = { workspace = true }
+lm-loader = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

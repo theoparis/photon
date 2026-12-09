@@ -3141,6 +3141,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lm-loader"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "memmap2",
+]
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3255,14 +3263,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
 dependencies = [
  "adler2",
-]
-
-[[package]]
-name = "model-loader"
-version = "0.1.0"
-dependencies = [
- "half",
- "memmap2",
 ]
 
 [[package]]
@@ -3706,7 +3706,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "burn-tensor",
- "model-loader",
+ "lm-loader",
  "photon-lm",
  "serde",
  "serde_json",
