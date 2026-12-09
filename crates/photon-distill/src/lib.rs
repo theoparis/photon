@@ -1,10 +1,12 @@
 //! Autodiff training and top-K logit distillation loop for PHOTON models.
 
+pub mod base_head;
 pub mod data;
 pub mod kd;
 pub mod optim;
 
 use anyhow::{Context, Result, ensure};
+use base_head::BaseHead;
 use data::{EagleShard, TokenDataset, TopKTeacherShard};
 use optim::{AdamWConfig, TrainablePhoton};
 use photon_lm::{
@@ -47,11 +49,16 @@ pub struct TrainSummary {
     pub steps: usize,
 }
 
-/// Source of training batches (raw token IDs, top-K teacher logits, or EAGLE hidden states).
+/// Source of training batches (raw token IDs, top-K teacher logits, EAGLE hidden states,
+/// or EAGLE with frozen base `embed`/`lm_head` for combined KL + hidden distillation).
 pub enum DataSource {
     Tokens(TokenDataset),
     Teacher(TopKTeacherShard),
     Eagle(EagleShard),
+    EagleKl {
+        shard: TopKTeacherShard,
+        base: BaseHead,
+    },
 }
 
 /// Cosine learning rate schedule with linear warmup.
@@ -119,6 +126,22 @@ pub fn train(
                 let h_loss = kd::eagle_hidden_loss(out.predicted_hidden, h_prev);
                 let h_val = h_loss.clone().into_scalar::<f32>();
                 (h_loss, h_val, 0.0, 0.0)
+            }
+            DataSource::EagleKl { shard, base } => {
+                let (tokens, t_ids, t_logits, cond) =
+                    shard.batch(step, cfg.batch_size, cfg.seq_len, device);
+                let h_prev = cond.expect("EagleKl requires KLOGITS2 shard with hidden states");
+                let embed = base.embed_batch(tokens);
+                let out = trainable.model.forward_eagle_batched(embed, h_prev.clone());
+                let logits = base.project_logits(out.predicted_hidden.clone());
+                let kd = kd::top_k_kl_loss(logits, t_ids, t_logits, cfg.kd_temp);
+                let h_loss = kd::eagle_hidden_loss(out.predicted_hidden, h_prev);
+                let kd_val = kd.clone().into_scalar::<f32>();
+                let h_val = h_loss.clone().into_scalar::<f32>();
+                let combined = kd
+                    .mul_scalar(cfg.kd_weight)
+                    .add(h_loss.mul_scalar(cfg.beta as f32));
+                (combined, h_val, 0.0, kd_val)
             }
             DataSource::Tokens(ds) => {
                 let tokens = ds.batch(step, cfg.batch_size, cfg.seq_len, device);
@@ -453,7 +476,7 @@ mod tests {
             let cfg = TrainConfig {
                 batch_size: 2,
                 seq_len: 8,
-                steps: 20,
+                steps: 40,
                 lr: 1e-2,
                 warmup_steps: 2,
                 adamw: AdamWConfig::default(),
@@ -468,6 +491,96 @@ mod tests {
             assert!(
                 summary.final_loss < summary.initial_loss * 0.7,
                 "{dtype:?}: EAGLE loss did not drop enough ({} -> {})",
+                summary.initial_loss,
+                summary.final_loss
+            );
+        }
+    }
+
+    #[test]
+    fn eagle_kl_plus_hidden_reduces_loss_in_f32_and_bf16() {
+        let device = Device::flex();
+        let seq_len = 32;
+        let top_k = 4;
+        let hidden_dim = 12;
+        let vocab = 32;
+        let tokens: Vec<u32> = (0..seq_len).map(|i| (i % 8) as u32).collect();
+        let mut ids = Vec::with_capacity(seq_len * top_k);
+        let mut logits = Vec::with_capacity(seq_len * top_k);
+        let mut hidden_bf16 = Vec::with_capacity(seq_len * hidden_dim);
+        for i in 0..seq_len {
+            let target = (i % 8) as u32;
+            ids.extend_from_slice(&[
+                target,
+                (target + 1) % vocab as u32,
+                (target + 2) % vocab as u32,
+                (target + 3) % vocab as u32,
+            ]);
+            logits.extend_from_slice(&[4.0, 1.0, 0.0, -1.0]);
+            for h in 0..hidden_dim {
+                let prev = if i > 0 && h == ((i - 1) % 8) {
+                    1.0
+                } else {
+                    0.0
+                };
+                hidden_bf16.push(data::f32_to_bf16_bits(prev));
+            }
+        }
+        for dtype in [FloatDType::F32, FloatDType::BF16] {
+            let dt = photon_lm::burn_tensor::DType::from(dtype);
+            let embed = photon_lm::burn_tensor::Tensor::<2>::random(
+                [vocab, hidden_dim],
+                photon_lm::burn_tensor::Distribution::Normal(0.0, 0.2),
+                (&device, dt),
+            )
+            .autodiff();
+            let lm_head = photon_lm::burn_tensor::Tensor::<2>::random(
+                [hidden_dim, vocab],
+                photon_lm::burn_tensor::Distribution::Normal(0.0, 0.2),
+                (&device, dt),
+            )
+            .autodiff();
+            let base = BaseHead {
+                vocab,
+                hidden: hidden_dim,
+                embed,
+                lm_head,
+            };
+            let mut model_cfg = PhotonConfig::tiny();
+            model_cfg.vocab = vocab;
+            model_cfg.eagle_hidden_dim = Some(hidden_dim);
+            let model = Photon::new(model_cfg, &device);
+            let mut trainable = TrainablePhoton::new(model, dtype, false);
+            let cfg = TrainConfig {
+                batch_size: 2,
+                seq_len: 8,
+                steps: 40,
+                lr: 1e-2,
+                warmup_steps: 2,
+                adamw: AdamWConfig::default(),
+                beta: 0.5,
+                kd_weight: 1.0,
+                kd_temp: 2.0,
+                log_every: 0,
+                save_every: 0,
+                out_path: None,
+            };
+            let ds = DataSource::EagleKl {
+                shard: TopKTeacherShard {
+                    seq_len,
+                    top_k,
+                    hidden_dim,
+                    tokens: tokens.clone(),
+                    ids: ids.clone(),
+                    logits: logits.clone(),
+                    hidden_bf16: hidden_bf16.clone(),
+                },
+                base,
+            };
+            let summary = train(&mut trainable, &ds, &cfg, &device).unwrap();
+            assert!(
+                summary.final_loss < summary.initial_loss * 0.7,
+                "{dtype:?}: EagleKl loss did not drop enough ({} -> {})",
                 summary.initial_loss,
                 summary.final_loss
             );

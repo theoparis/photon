@@ -3794,6 +3794,7 @@ name = "photon-distill"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "lm-loader",
  "memmap2",
  "photon-lm",
  "serde_json",
