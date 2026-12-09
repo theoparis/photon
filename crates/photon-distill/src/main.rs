@@ -13,7 +13,7 @@ use std::{env, path::PathBuf};
 
 const USAGE: &str = "\
 usage: photon-distill [--bundle <in.photon|in.json> | --tiny | --drafter --vocab V]
-                      [--d-model N] [--chunk-len N]
+                      [--d-model N] [--chunk-len N] [--cond-dim N]
                       [--out <out.photon>] [--data <tokens.bin>]
                       [--teacher <logits.klogits>]
                       [--backend flex|cuda|wgpu|cpu] [--dtype f32|bf16|f16]
@@ -23,7 +23,12 @@ usage: photon-distill [--bundle <in.photon|in.json> | --tiny | --drafter --vocab
                       [--freeze-embed] [--log-every N] [--save-every N]
 ";
 
-fn drafter_config(vocab: usize, d_model: usize, chunk_len: usize) -> PhotonConfig {
+fn drafter_config(
+    vocab: usize,
+    d_model: usize,
+    chunk_len: usize,
+    cond_dim: Option<usize>,
+) -> PhotonConfig {
     let heads = (d_model / 64).max(2);
     let mut level1 = LevelConfig::new(chunk_len, d_model, heads, 2, ChunkerKind::Linear);
     level1.encoder_layers = 2;
@@ -33,6 +38,7 @@ fn drafter_config(vocab: usize, d_model: usize, chunk_len: usize) -> PhotonConfi
         vocab,
         d_model,
         decoder_d_model: None,
+        cond_dim,
         max_seq_len: 1024,
         levels: vec![level1],
         recursive_weight: 0.5,
@@ -66,6 +72,7 @@ fn main() -> Result<()> {
     let mut drafter_vocab: Option<usize> = None;
     let mut drafter_d_model = 256usize;
     let mut drafter_chunk_len = 4usize;
+    let mut drafter_cond_dim: Option<usize> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut data_path: Option<PathBuf> = None;
     let mut teacher_path: Option<PathBuf> = None;
@@ -98,6 +105,7 @@ fn main() -> Result<()> {
             "--vocab" => drafter_vocab = Some(args.next().context("--vocab")?.parse()?),
             "--d-model" => drafter_d_model = args.next().context("--d-model")?.parse()?,
             "--chunk-len" => drafter_chunk_len = args.next().context("--chunk-len")?.parse()?,
+            "--cond-dim" => drafter_cond_dim = Some(args.next().context("--cond-dim")?.parse()?),
             "--out" => out_path = Some(PathBuf::from(args.next().context("--out")?)),
             "--data" => data_path = Some(PathBuf::from(args.next().context("--data")?)),
             "--teacher" => teacher_path = Some(PathBuf::from(args.next().context("--teacher")?)),
@@ -123,6 +131,14 @@ fn main() -> Result<()> {
     let device = resolve_device(backend.as_deref())?;
     let dtype = parse_dtype(&dtype_str)?;
 
+    let teacher_shard = teacher_path
+        .as_deref()
+        .map(TopKTeacherShard::open)
+        .transpose()?;
+    let inferred_cond_dim = teacher_shard
+        .as_ref()
+        .and_then(|s| (s.hidden_dim > 0).then_some(s.hidden_dim));
+
     let model = match (bundle_path, tiny, drafter) {
         (Some(path), false, false) => {
             let bundle = load_bundle(&path)?;
@@ -132,7 +148,8 @@ fn main() -> Result<()> {
         (None, true, false) => Photon::new(PhotonConfig::tiny(), &device).cast(dtype),
         (None, false, true) => {
             let vocab = drafter_vocab.context("--drafter requires --vocab <V>")?;
-            let cfg = drafter_config(vocab, drafter_d_model, drafter_chunk_len);
+            let cond_dim = drafter_cond_dim.or(inferred_cond_dim);
+            let cfg = drafter_config(vocab, drafter_d_model, drafter_chunk_len, cond_dim);
             Photon::new(cfg, &device).cast(dtype)
         }
         (None, false, false) => {
@@ -145,8 +162,8 @@ fn main() -> Result<()> {
     let compression = model.config.cumulative_chunk(model.config.levels());
     let seq_len = seq_len.unwrap_or(compression * 2);
 
-    let source = if let Some(path) = teacher_path {
-        DataSource::Teacher(TopKTeacherShard::open(&path)?)
+    let source = if let Some(shard) = teacher_shard {
+        DataSource::Teacher(shard)
     } else if let Some(path) = data_path {
         DataSource::Tokens(TokenDataset::from_u32_bin(&path)?)
     } else {
@@ -159,7 +176,8 @@ fn main() -> Result<()> {
 
     let mut trainable = TrainablePhoton::new(model, dtype, freeze_embed);
     eprintln!(
-        "photon-distill: vocab={vocab}, compression={compression}, trainable_params={}, dtype={dtype_str}, freeze_embed={freeze_embed}",
+        "photon-distill: vocab={vocab}, compression={compression}, cond_dim={:?}, trainable_params={}, dtype={dtype_str}, freeze_embed={freeze_embed}",
+        trainable.model.config.cond_dim,
         trainable.trainable_params(),
     );
 

@@ -4,8 +4,25 @@ use anyhow::{Context, Result, bail, ensure};
 use photon_lm::burn_tensor::{Device, Int, Tensor, TensorData};
 use std::{fs::File, io::Write, path::Path};
 
-/// Magic bytes for a sparse top-K teacher logit shard.
+/// Magic bytes for a sparse top-K teacher logit shard (v1: tokens + top-K logits).
 pub const KLOGITS_MAGIC: &[u8; 8] = b"KLOGITS1";
+/// Magic bytes for a sparse top-K teacher logit + BF16 hidden-state shard (v2).
+pub const KLOGITS2_MAGIC: &[u8; 8] = b"KLOGITS2";
+
+/// Round an `f32` to IEEE-754 `bf16` raw bits (round-to-nearest-even).
+#[inline]
+pub fn f32_to_bf16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let lsb = (bits >> 16) & 1;
+    let rounding_bias = 0x7fff + lsb;
+    (bits.wrapping_add(rounding_bias) >> 16) as u16
+}
+
+/// Expand raw `bf16` bits back to `f32`.
+#[inline]
+pub fn bf16_bits_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
 
 /// Flat stream of token IDs (`u32`) sampled into `[batch, seq_len]` windows.
 pub struct TokenDataset {
@@ -88,7 +105,8 @@ impl TokenDataset {
     }
 }
 
-/// Sparse top-K teacher logits aligned 1-to-1 with a token sequence.
+/// Sparse top-K teacher logits aligned 1-to-1 with a token sequence, with
+/// optional BF16 base-model hidden states (`KLOGITS2`).
 ///
 /// Binary layout (`KLOGITS1`, little-endian):
 /// - `magic`: `[u8; 8]` = `b"KLOGITS1"`
@@ -97,33 +115,62 @@ impl TokenDataset {
 /// - `tokens`: `[u32; seq_len]` (the input token IDs)
 /// - `ids`: `[u32; seq_len * top_k]` (top-K teacher token IDs per position)
 /// - `logits`: `[f32; seq_len * top_k]` (top-K teacher logits per position)
+///
+/// Binary layout (`KLOGITS2`, little-endian):
+/// - `magic`: `[u8; 8]` = `b"KLOGITS2"`
+/// - `seq_len`: `u64`
+/// - `top_k`: `u32`
+/// - `hidden_dim`: `u32` (0 if absent)
+/// - `tokens`, `ids`, `logits` as above
+/// - `hidden_bf16`: `[u16; seq_len * hidden_dim]` (BF16 `h_prev` per position)
 pub struct TopKTeacherShard {
     pub seq_len: usize,
     pub top_k: usize,
+    pub hidden_dim: usize,
     pub tokens: Vec<u32>,
     pub ids: Vec<u32>,
     pub logits: Vec<f32>,
+    pub hidden_bf16: Vec<u16>,
 }
 
 impl TopKTeacherShard {
-    /// Read a `KLOGITS1` shard from disk.
+    /// Read a `KLOGITS1` or `KLOGITS2` shard from disk.
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         // SAFETY: read-only mapping dropped before returning.
         let bytes = unsafe { memmap2::Mmap::map(&file) }
             .with_context(|| format!("mapping {}", path.display()))?;
-        if bytes.len() < 20 || &bytes[..8] != KLOGITS_MAGIC {
-            bail!("{}: not a KLOGITS1 teacher shard", path.display());
+        if bytes.len() < 20 {
+            bail!("{}: truncated teacher shard", path.display());
         }
+        let is_v2 = if &bytes[..8] == KLOGITS_MAGIC {
+            false
+        } else if &bytes[..8] == KLOGITS2_MAGIC {
+            true
+        } else {
+            bail!("{}: not a KLOGITS1/KLOGITS2 teacher shard", path.display());
+        };
+        let header_len = if is_v2 { 24 } else { 20 };
+        ensure!(
+            bytes.len() >= header_len,
+            "{}: truncated KLOGITS header",
+            path.display()
+        );
         let seq_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
         let top_k = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
-        ensure!(seq_len > 0 && top_k > 0, "empty KLOGITS1 shard");
+        let hidden_dim = if is_v2 {
+            u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize
+        } else {
+            0
+        };
+        ensure!(seq_len > 0 && top_k > 0, "empty KLOGITS shard");
 
         let tokens_bytes = seq_len * 4;
         let entries = seq_len * top_k;
         let ids_bytes = entries * 4;
         let logits_bytes = entries * 4;
-        let expected = 20 + tokens_bytes + ids_bytes + logits_bytes;
+        let hidden_bytes = seq_len * hidden_dim * 2;
+        let expected = header_len + tokens_bytes + ids_bytes + logits_bytes + hidden_bytes;
         ensure!(
             bytes.len() == expected,
             "{}: expected {expected} bytes, got {}",
@@ -131,7 +178,7 @@ impl TopKTeacherShard {
             bytes.len()
         );
 
-        let mut off = 20;
+        let mut off = header_len;
         let tokens: Vec<u32> = bytes[off..off + tokens_bytes]
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
@@ -146,25 +193,44 @@ impl TopKTeacherShard {
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
             .collect();
+        off += logits_bytes;
+        let hidden_bf16: Vec<u16> = if hidden_dim > 0 {
+            bytes[off..off + hidden_bytes]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         Ok(Self {
             seq_len,
             top_k,
+            hidden_dim,
             tokens,
             ids,
             logits,
+            hidden_bf16,
         })
     }
 
-    /// Write a `KLOGITS1` shard to disk.
+    /// Write a `KLOGITS1` (when `hidden_dim == 0`) or `KLOGITS2` shard to disk.
     pub fn write(&self, path: &Path) -> Result<()> {
         ensure!(self.tokens.len() == self.seq_len);
         ensure!(self.ids.len() == self.seq_len * self.top_k);
         ensure!(self.logits.len() == self.seq_len * self.top_k);
+        ensure!(self.hidden_bf16.len() == self.seq_len * self.hidden_dim);
         let mut f = File::create(path).with_context(|| format!("creating {}", path.display()))?;
-        f.write_all(KLOGITS_MAGIC)?;
-        f.write_all(&(self.seq_len as u64).to_le_bytes())?;
-        f.write_all(&(self.top_k as u32).to_le_bytes())?;
+        if self.hidden_dim > 0 {
+            f.write_all(KLOGITS2_MAGIC)?;
+            f.write_all(&(self.seq_len as u64).to_le_bytes())?;
+            f.write_all(&(self.top_k as u32).to_le_bytes())?;
+            f.write_all(&(self.hidden_dim as u32).to_le_bytes())?;
+        } else {
+            f.write_all(KLOGITS_MAGIC)?;
+            f.write_all(&(self.seq_len as u64).to_le_bytes())?;
+            f.write_all(&(self.top_k as u32).to_le_bytes())?;
+        }
         for &t in &self.tokens {
             f.write_all(&t.to_le_bytes())?;
         }
@@ -174,17 +240,20 @@ impl TopKTeacherShard {
         for &v in &self.logits {
             f.write_all(&v.to_le_bytes())?;
         }
+        for &h in &self.hidden_bf16 {
+            f.write_all(&h.to_le_bytes())?;
+        }
         Ok(())
     }
 
-    /// Sample a `[batch, seq_len]` window of `(tokens, teacher_ids, teacher_logits)`.
+    /// Sample a `[batch, seq_len]` window of `(tokens, teacher_ids, teacher_logits, cond_hidden)`.
     pub fn batch(
         &self,
         step: usize,
         batch: usize,
         seq_len: usize,
         device: &Device,
-    ) -> (Tensor<2, Int>, Tensor<3, Int>, Tensor<3>) {
+    ) -> (Tensor<2, Int>, Tensor<3, Int>, Tensor<3>, Option<Tensor<3>>) {
         assert!(
             self.seq_len >= seq_len,
             "teacher shard length {} < seq_len {seq_len}",
@@ -192,9 +261,15 @@ impl TopKTeacherShard {
         );
         let max_start = (self.seq_len - seq_len).max(1);
         let k = self.top_k;
+        let hdim = self.hidden_dim;
         let mut flat_tok = Vec::with_capacity(batch * seq_len);
         let mut flat_ids = Vec::with_capacity(batch * seq_len * k);
         let mut flat_logits = Vec::with_capacity(batch * seq_len * k);
+        let mut flat_hidden = if hdim > 0 {
+            Vec::with_capacity(batch * seq_len * hdim)
+        } else {
+            Vec::new()
+        };
         for b in 0..batch {
             let start = (step
                 .wrapping_mul(batch)
@@ -209,6 +284,12 @@ impl TopKTeacherShard {
                     flat_ids.push(self.ids[base + j] as i32);
                     flat_logits.push(self.logits[base + j]);
                 }
+                if hdim > 0 {
+                    let hbase = pos * hdim;
+                    for j in 0..hdim {
+                        flat_hidden.push(bf16_bits_to_f32(self.hidden_bf16[hbase + j]));
+                    }
+                }
             }
         }
         let tokens =
@@ -217,6 +298,9 @@ impl TopKTeacherShard {
             Tensor::<3, Int>::from_data(TensorData::new(flat_ids, [batch, seq_len, k]), device);
         let logits =
             Tensor::<3>::from_data(TensorData::new(flat_logits, [batch, seq_len, k]), device);
-        (tokens, ids, logits)
+        let cond = (hdim > 0).then(|| {
+            Tensor::<3>::from_data(TensorData::new(flat_hidden, [batch, seq_len, hdim]), device)
+        });
+        (tokens, ids, logits, cond)
     }
 }

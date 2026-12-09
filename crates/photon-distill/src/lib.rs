@@ -111,15 +111,22 @@ pub fn train(
 
     for step in 0..cfg.steps {
         let lr = cosine_lr(step, cfg.steps, cfg.warmup_steps, cfg.lr);
-        let (tokens, teacher) = match source {
-            DataSource::Tokens(ds) => (ds.batch(step, cfg.batch_size, cfg.seq_len, device), None),
+        let (tokens, teacher, cond) = match source {
+            DataSource::Tokens(ds) => (
+                ds.batch(step, cfg.batch_size, cfg.seq_len, device),
+                None,
+                None,
+            ),
             DataSource::Teacher(shard) => {
-                let (tok, ids, logits) = shard.batch(step, cfg.batch_size, cfg.seq_len, device);
-                (tok, Some((ids, logits)))
+                let (tok, ids, logits, cond) =
+                    shard.batch(step, cfg.batch_size, cfg.seq_len, device);
+                (tok, Some((ids, logits)), cond)
             }
         };
 
-        let out = trainable.model.forward_batched(tokens.clone());
+        let out = trainable
+            .model
+            .forward_batched_with_cond(tokens.clone(), cond);
         let parts = photon_loss_batched(
             out.reconstruction_logits.clone(),
             tokens,
@@ -291,9 +298,11 @@ mod tests {
         let shard = TopKTeacherShard {
             seq_len,
             top_k,
+            hidden_dim: 0,
             tokens,
             ids,
             logits,
+            hidden_bf16: Vec::new(),
         };
         let cfg = TrainConfig {
             batch_size: 2,
@@ -316,5 +325,81 @@ mod tests {
             summary.initial_loss,
             summary.final_loss
         );
+    }
+
+    #[test]
+    fn hidden_conditioned_distillation_trains_cond_proj_and_reduces_loss() {
+        let device = Device::flex();
+        let mut model_cfg = PhotonConfig::tiny();
+        model_cfg.cond_dim = Some(12);
+        let model = Photon::new(model_cfg, &device);
+        let cond_before: Vec<f32> = model
+            .cond_proj
+            .as_ref()
+            .unwrap()
+            .weight
+            .clone()
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        let mut trainable = TrainablePhoton::new(model, FloatDType::F32, false);
+
+        let seq_len = 32;
+        let top_k = 4;
+        let hidden_dim = 12;
+        let tokens: Vec<u32> = (0..seq_len).map(|i| (i % 8) as u32).collect();
+        let mut ids = Vec::with_capacity(seq_len * top_k);
+        let mut logits = Vec::with_capacity(seq_len * top_k);
+        let mut hidden_bf16 = Vec::with_capacity(seq_len * hidden_dim);
+        for i in 0..seq_len {
+            let target = (i % 8) as u32;
+            ids.extend_from_slice(&[
+                target,
+                (target + 1) % 64,
+                (target + 2) % 64,
+                (target + 3) % 64,
+            ]);
+            logits.extend_from_slice(&[4.0, 1.0, 0.0, -1.0]);
+            for h in 0..hidden_dim {
+                let v = if h == (target as usize) { 1.0 } else { 0.0 };
+                hidden_bf16.push(data::f32_to_bf16_bits(v));
+            }
+        }
+        let shard = TopKTeacherShard {
+            seq_len,
+            top_k,
+            hidden_dim,
+            tokens,
+            ids,
+            logits,
+            hidden_bf16,
+        };
+        let cfg = TrainConfig {
+            batch_size: 2,
+            seq_len: 8,
+            steps: 12,
+            lr: 1e-2,
+            warmup_steps: 2,
+            adamw: AdamWConfig::default(),
+            beta: 0.5,
+            kd_weight: 1.0,
+            kd_temp: 2.0,
+            log_every: 0,
+            save_every: 0,
+            out_path: None,
+        };
+        let summary = train(&mut trainable, &DataSource::Teacher(shard), &cfg, &device).unwrap();
+        assert!(summary.final_loss < summary.initial_loss * 0.7);
+        let cond_after: Vec<f32> = trainable
+            .model
+            .cond_proj
+            .as_ref()
+            .unwrap()
+            .weight
+            .clone()
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        assert_ne!(cond_before, cond_after, "cond_proj must receive gradients");
     }
 }

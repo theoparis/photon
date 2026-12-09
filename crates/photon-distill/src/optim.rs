@@ -301,6 +301,9 @@ fn for_each_trainable_param(
         }
         visit_linear(&mut model.lm_head, f);
     }
+    if let Some(proj) = &mut model.cond_proj {
+        visit_linear(proj, f);
+    }
     for s in &mut model.start_latents {
         f(ParamRef::D1(s));
     }
