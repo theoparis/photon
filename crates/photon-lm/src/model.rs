@@ -35,6 +35,19 @@ pub struct BatchedPhotonOutput {
     pub hierarchy: Hierarchy,
 }
 
+/// Outputs of an EAGLE-style batched hidden-state drafter pass (`[B, T, H]`).
+#[derive(Debug)]
+pub struct EagleBatchedOutput {
+    /// Predicted base-model hidden states `[B, T, H]` (aligned to `h_prev[t]`).
+    pub predicted_hidden: Tensor<3>,
+    /// `X̂^(l-1)` for `l = 1..=L`, finest first: `[B, M_{l-1}, D_{l-1}]`.
+    pub reconstructions: Vec<Tensor<3>>,
+    /// `X^(l)` for `l = 0..=L`: `[B, M_l, D_l]`.
+    pub encoder_states: Vec<Tensor<3>>,
+    /// Level bookkeeping for this sequence length.
+    pub hierarchy: Hierarchy,
+}
+
 /// The full hierarchical autoregressive model.
 #[derive(Debug, Clone)]
 pub struct Photon {
@@ -48,6 +61,10 @@ pub struct Photon {
     /// Optional external hidden-state projection `[cond_dim, D_0]` added to
     /// encoder token embeddings when `config.cond_dim` is set.
     pub cond_proj: Option<Linear>,
+    /// Optional EAGLE input fusion `[2 * H, D_0]` when `config.eagle_hidden_dim` is set.
+    pub eagle_in: Option<Linear>,
+    /// Optional EAGLE output head `[D_0^dec, H]` when `config.eagle_hidden_dim` is set.
+    pub eagle_out: Option<Linear>,
     /// Encoder levels, level 1 first.
     pub encoder: Vec<EncoderLevel>,
     /// Decoder levels, level 1 first.
@@ -68,19 +85,35 @@ impl Photon {
             panic!("invalid PHOTON config: {err}");
         }
         let levels = config.levels();
-        let embed = Tensor::<2>::random(
-            [config.vocab, config.d_model],
-            Distribution::Normal(0.0, 0.02),
-            device,
-        );
         let decoder_d_model = config.decoder_d_model();
-        let decoder_embed = (decoder_d_model != config.d_model).then(|| {
-            Tensor::<2>::random(
-                [config.vocab, decoder_d_model],
-                Distribution::Normal(0.0, 0.02),
-                device,
-            )
-        });
+        let (embed, decoder_embed, lm_head, eagle_in, eagle_out) =
+            if let Some(h) = config.eagle_hidden_dim {
+                (
+                    Tensor::<2>::zeros([1, config.d_model], device),
+                    None,
+                    Linear::from_parts(
+                        Tensor::<2>::zeros([1, 1], device),
+                        Tensor::<1>::zeros([1], device),
+                    ),
+                    Some(Linear::new(2 * h, config.d_model, device)),
+                    Some(Linear::new(decoder_d_model, h, device)),
+                )
+            } else {
+                let embed = Tensor::<2>::random(
+                    [config.vocab, config.d_model],
+                    Distribution::Normal(0.0, 0.02),
+                    device,
+                );
+                let decoder_embed = (decoder_d_model != config.d_model).then(|| {
+                    Tensor::<2>::random(
+                        [config.vocab, decoder_d_model],
+                        Distribution::Normal(0.0, 0.02),
+                        device,
+                    )
+                });
+                let lm_head = Linear::new(decoder_d_model, config.vocab, device);
+                (embed, decoder_embed, lm_head, None, None)
+            };
         let cond_proj = config
             .cond_dim
             .map(|cond_dim| Linear::new(cond_dim, config.d_model, device));
@@ -109,7 +142,6 @@ impl Photon {
                 )
             })
             .collect();
-        let lm_head = Linear::new(decoder_d_model, config.vocab, device);
         let start_latents = config
             .levels
             .iter()
@@ -123,6 +155,8 @@ impl Photon {
             embed,
             decoder_embed,
             cond_proj,
+            eagle_in,
+            eagle_out,
             encoder,
             decoder,
             lm_head,
@@ -139,6 +173,8 @@ impl Photon {
             embed: self.embed.cast(dtype),
             decoder_embed: self.decoder_embed.map(|e| e.cast(dtype)),
             cond_proj: self.cond_proj.map(|p| p.cast(dtype)),
+            eagle_in: self.eagle_in.map(|p| p.cast(dtype)),
+            eagle_out: self.eagle_out.map(|p| p.cast(dtype)),
             encoder: self.encoder.into_iter().map(|e| e.cast(dtype)).collect(),
             decoder: self.decoder.into_iter().map(|d| d.cast(dtype)).collect(),
             lm_head: self.lm_head.cast(dtype),
@@ -251,6 +287,88 @@ impl Photon {
         let reconstruction_logits = self.lm_head.forward_3d(x_hat);
         BatchedPhotonOutput {
             reconstruction_logits,
+            reconstructions: reconstructions.into_iter().map(Option::unwrap).collect(),
+            encoder_states,
+            hierarchy,
+        }
+    }
+
+    /// Run only the bottom-up encoder hierarchy on precomputed `[T, D_0]` features.
+    pub fn encode_features(&self, x0: Tensor<2>) -> Vec<Tensor<2>> {
+        let seq_len = x0.dims()[0];
+        Hierarchy::new(seq_len, &self.chunk_lens())
+            .unwrap_or_else(|err| panic!("cannot build hierarchy for {seq_len} tokens: {err}"));
+        let mut encoder_states = vec![x0];
+        for (i, level) in self.encoder.iter().enumerate() {
+            let x = level.forward(encoder_states[i].clone());
+            encoder_states.push(x);
+        }
+        encoder_states
+    }
+
+    /// Run only the bottom-up encoder hierarchy on precomputed `[B, T, D_0]` features.
+    pub fn encode_features_batched(&self, x0: Tensor<3>) -> Vec<Tensor<3>> {
+        let [_batch, seq_len, _dim] = x0.dims();
+        Hierarchy::new(seq_len, &self.chunk_lens())
+            .unwrap_or_else(|err| panic!("cannot build hierarchy for {seq_len} tokens: {err}"));
+        let mut encoder_states = vec![x0];
+        for (i, level) in self.encoder.iter().enumerate() {
+            let x = level.forward_batched(encoder_states[i].clone());
+            encoder_states.push(x);
+        }
+        encoder_states
+    }
+
+    /// Project `[T, H]` base token embeddings and `[T, H]` base hidden states into
+    /// `[T, D_0]` EAGLE encoder features.
+    pub fn eagle_project_input(&self, embed: Tensor<2>, h_prev: Tensor<2>) -> Tensor<2> {
+        let proj = self
+            .eagle_in
+            .as_ref()
+            .expect("eagle_project_input requires config.eagle_hidden_dim");
+        let cat = Tensor::cat(vec![embed, h_prev], 1);
+        proj.forward(cat)
+    }
+
+    /// Project `[B, T, H]` base token embeddings and `[B, T, H]` base hidden states
+    /// into `[B, T, D_0]` EAGLE encoder features.
+    pub fn eagle_project_input_batched(&self, embed: Tensor<3>, h_prev: Tensor<3>) -> Tensor<3> {
+        let proj = self
+            .eagle_in
+            .as_ref()
+            .expect("eagle_project_input_batched requires config.eagle_hidden_dim");
+        let cat = Tensor::cat(vec![embed, h_prev], 2);
+        proj.forward_3d(cat)
+    }
+
+    /// Run the EAGLE-style hidden-state drafter forward pass on `[B, T, H]` base
+    /// embeddings and `[B, T, H]` base hidden states, returning predicted `[B, T, H]`
+    /// next-token hidden states.
+    pub fn forward_eagle_batched(&self, embed: Tensor<3>, h_prev: Tensor<3>) -> EagleBatchedOutput {
+        let [_batch, seq_len, _h] = embed.dims();
+        let hierarchy = Hierarchy::new(seq_len, &self.chunk_lens())
+            .unwrap_or_else(|err| panic!("cannot build hierarchy for {seq_len} tokens: {err}"));
+
+        let x0 = self.eagle_project_input_batched(embed, h_prev);
+        let encoder_states = self.encode_features_batched(x0);
+        let levels = self.config.levels();
+        let mut x_hat = encoder_states[levels].clone();
+        let mut reconstructions = vec![None; levels];
+        for l in (1..=levels).rev() {
+            let units = hierarchy.units(l);
+            let prev = shift_right_batched(x_hat.clone(), &self.start_latents[l - 1], units);
+            let target = encoder_states[l - 1].clone();
+            x_hat = self.decoder[l - 1].forward_teacher_batched(prev, target);
+            reconstructions[l - 1] = Some(x_hat.clone());
+        }
+
+        let out_head = self
+            .eagle_out
+            .as_ref()
+            .expect("forward_eagle_batched requires config.eagle_hidden_dim");
+        let predicted_hidden = out_head.forward_3d(x_hat);
+        EagleBatchedOutput {
+            predicted_hidden,
             reconstructions: reconstructions.into_iter().map(Option::unwrap).collect(),
             encoder_states,
             hierarchy,
@@ -757,5 +875,52 @@ mod tests {
             .try_to_vec()
             .unwrap();
         assert_ne!(lp, lc);
+    }
+
+    #[test]
+    fn eagle_mode_omits_vocab_tables_and_predicts_hidden_states() {
+        let device = device();
+        let mut config = PhotonConfig::tiny();
+        config.vocab = 100_000;
+        config.eagle_hidden_dim = Some(16);
+        config.validate().unwrap();
+
+        let model = Photon::new(config, &device);
+        assert!(model.eagle_in.is_some());
+        assert!(model.eagle_out.is_some());
+
+        let bundle = model.to_bundle();
+        assert!(
+            !bundle
+                .tensors
+                .contains_key(crate::bundle::names::TOKEN_EMBED)
+        );
+        assert!(
+            !bundle
+                .tensors
+                .contains_key(crate::bundle::names::LM_HEAD_WEIGHT)
+        );
+        assert!(
+            bundle
+                .tensors
+                .contains_key(crate::bundle::names::EAGLE_IN_WEIGHT)
+        );
+        assert!(
+            bundle
+                .tensors
+                .contains_key(crate::bundle::names::EAGLE_OUT_WEIGHT)
+        );
+
+        let back = Photon::from_bundle(&bundle, &device).unwrap();
+        assert_eq!(back.to_bundle(), bundle);
+        let placed =
+            Photon::from_bundle_placed_dtype(bundle, &|_| device.clone(), FloatDType::BF16)
+                .unwrap();
+        assert!(placed.eagle_in.is_some());
+
+        let embed = Tensor::<3>::ones([2, 8, 16], &device);
+        let h_prev = Tensor::<3>::ones([2, 8, 16], &device);
+        let out = model.forward_eagle_batched(embed, h_prev);
+        assert_eq!(out.predicted_hidden.dims(), [2, 8, 16]);
     }
 }

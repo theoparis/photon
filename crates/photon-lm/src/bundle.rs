@@ -29,6 +29,14 @@ pub mod names {
     pub const COND_PROJ_WEIGHT: &str = "cond_proj.weight";
     /// `[D_0]` external hidden-state conditioning projection bias.
     pub const COND_PROJ_BIAS: &str = "cond_proj.bias";
+    /// `[2 * H, D_0]` EAGLE input fusion projection weight.
+    pub const EAGLE_IN_WEIGHT: &str = "eagle_in.weight";
+    /// `[D_0]` EAGLE input fusion projection bias.
+    pub const EAGLE_IN_BIAS: &str = "eagle_in.bias";
+    /// `[D_0^dec, H]` EAGLE output hidden-state head weight.
+    pub const EAGLE_OUT_WEIGHT: &str = "eagle_out.weight";
+    /// `[H]` EAGLE output hidden-state head bias.
+    pub const EAGLE_OUT_BIAS: &str = "eagle_out.bias";
     /// `[D_0, vocab]` output projection.
     pub const LM_HEAD_WEIGHT: &str = "lm_head.weight";
     /// `[vocab]` output bias.
@@ -539,12 +547,45 @@ impl Photon {
     /// Export every parameter under its canonical name.
     pub fn to_bundle(&self) -> PhotonBundle {
         let mut tensors = BTreeMap::new();
-        put(&mut tensors, names::TOKEN_EMBED.to_string(), &self.embed);
-        if let Some(decoder_embed) = &self.decoder_embed {
+        if let (Some(eagle_in), Some(eagle_out)) = (&self.eagle_in, &self.eagle_out) {
             put(
                 &mut tensors,
-                names::DECODER_TOKEN_EMBED.to_string(),
-                decoder_embed,
+                names::EAGLE_IN_WEIGHT.to_string(),
+                &eagle_in.weight,
+            );
+            put(
+                &mut tensors,
+                names::EAGLE_IN_BIAS.to_string(),
+                &eagle_in.bias,
+            );
+            put(
+                &mut tensors,
+                names::EAGLE_OUT_WEIGHT.to_string(),
+                &eagle_out.weight,
+            );
+            put(
+                &mut tensors,
+                names::EAGLE_OUT_BIAS.to_string(),
+                &eagle_out.bias,
+            );
+        } else {
+            put(&mut tensors, names::TOKEN_EMBED.to_string(), &self.embed);
+            if let Some(decoder_embed) = &self.decoder_embed {
+                put(
+                    &mut tensors,
+                    names::DECODER_TOKEN_EMBED.to_string(),
+                    decoder_embed,
+                );
+            }
+            put(
+                &mut tensors,
+                names::LM_HEAD_WEIGHT.to_string(),
+                &self.lm_head.weight,
+            );
+            put(
+                &mut tensors,
+                names::LM_HEAD_BIAS.to_string(),
+                &self.lm_head.bias,
             );
         }
         if let Some(cond_proj) = &self.cond_proj {
@@ -559,16 +600,6 @@ impl Photon {
                 &cond_proj.bias,
             );
         }
-        put(
-            &mut tensors,
-            names::LM_HEAD_WEIGHT.to_string(),
-            &self.lm_head.weight,
-        );
-        put(
-            &mut tensors,
-            names::LM_HEAD_BIAS.to_string(),
-            &self.lm_head.bias,
-        );
 
         for l in 1..=self.config.levels() {
             put(&mut tensors, names::start(l), &self.start_latents[l - 1]);
@@ -631,26 +662,58 @@ impl Photon {
         let map = &bundle.tensors;
         let levels = model.config.levels();
 
-        if let Some(v) = get_optional(
-            map,
-            names::TOKEN_EMBED,
-            [bundle.config.vocab, bundle.config.d_model],
-            device,
-        )? {
-            model.embed = v;
-        } else if strict {
-            return Err(BundleError::Missing(names::TOKEN_EMBED.into()));
-        }
         let decoder_d_model = bundle.config.decoder_d_model();
-        if let Some(v) = get_optional(
-            map,
-            names::DECODER_TOKEN_EMBED,
-            [bundle.config.vocab, decoder_d_model],
-            device,
-        )? {
-            model.decoder_embed = Some(v);
-        } else if strict && decoder_d_model != bundle.config.d_model {
-            return Err(BundleError::Missing(names::DECODER_TOKEN_EMBED.into()));
+        if let Some(h) = bundle.config.eagle_hidden_dim {
+            let in_w = get_optional(
+                map,
+                names::EAGLE_IN_WEIGHT,
+                [2 * h, bundle.config.d_model],
+                device,
+            )?;
+            let in_b = get_optional(map, names::EAGLE_IN_BIAS, [bundle.config.d_model], device)?;
+            match (in_w, in_b) {
+                (Some(w), Some(b)) => model.eagle_in = Some(Linear::from_parts(w, b)),
+                (None, _) if strict => {
+                    return Err(BundleError::Missing(names::EAGLE_IN_WEIGHT.into()));
+                }
+                (_, None) if strict => {
+                    return Err(BundleError::Missing(names::EAGLE_IN_BIAS.into()));
+                }
+                _ => {}
+            }
+            let out_w = get_optional(map, names::EAGLE_OUT_WEIGHT, [decoder_d_model, h], device)?;
+            let out_b = get_optional(map, names::EAGLE_OUT_BIAS, [h], device)?;
+            match (out_w, out_b) {
+                (Some(w), Some(b)) => model.eagle_out = Some(Linear::from_parts(w, b)),
+                (None, _) if strict => {
+                    return Err(BundleError::Missing(names::EAGLE_OUT_WEIGHT.into()));
+                }
+                (_, None) if strict => {
+                    return Err(BundleError::Missing(names::EAGLE_OUT_BIAS.into()));
+                }
+                _ => {}
+            }
+        } else {
+            if let Some(v) = get_optional(
+                map,
+                names::TOKEN_EMBED,
+                [bundle.config.vocab, bundle.config.d_model],
+                device,
+            )? {
+                model.embed = v;
+            } else if strict {
+                return Err(BundleError::Missing(names::TOKEN_EMBED.into()));
+            }
+            if let Some(v) = get_optional(
+                map,
+                names::DECODER_TOKEN_EMBED,
+                [bundle.config.vocab, decoder_d_model],
+                device,
+            )? {
+                model.decoder_embed = Some(v);
+            } else if strict && decoder_d_model != bundle.config.d_model {
+                return Err(BundleError::Missing(names::DECODER_TOKEN_EMBED.into()));
+            }
         }
         if let Some(cond_dim) = bundle.config.cond_dim {
             let w = get_optional(
@@ -673,16 +736,19 @@ impl Photon {
                 _ => {}
             }
         }
-        let head_w = [decoder_d_model, bundle.config.vocab];
-        if let Some(v) = get_optional(map, names::LM_HEAD_WEIGHT, head_w, device)? {
-            model.lm_head.weight = v;
-        } else if strict {
-            return Err(BundleError::Missing(names::LM_HEAD_WEIGHT.into()));
-        }
-        if let Some(v) = get_optional(map, names::LM_HEAD_BIAS, [bundle.config.vocab], device)? {
-            model.lm_head.bias = v;
-        } else if strict {
-            return Err(BundleError::Missing(names::LM_HEAD_BIAS.into()));
+        if bundle.config.eagle_hidden_dim.is_none() {
+            let head_w = [decoder_d_model, bundle.config.vocab];
+            if let Some(v) = get_optional(map, names::LM_HEAD_WEIGHT, head_w, device)? {
+                model.lm_head.weight = v;
+            } else if strict {
+                return Err(BundleError::Missing(names::LM_HEAD_WEIGHT.into()));
+            }
+            if let Some(v) = get_optional(map, names::LM_HEAD_BIAS, [bundle.config.vocab], device)?
+            {
+                model.lm_head.bias = v;
+            } else if strict {
+                return Err(BundleError::Missing(names::LM_HEAD_BIAS.into()));
+            }
         }
 
         for l in 1..=levels {
@@ -827,24 +893,60 @@ impl Photon {
         let levels = config.levels();
         let decoder_d_model = config.decoder_d_model();
 
-        let embed = take_tensor(
-            map,
-            names::TOKEN_EMBED,
-            [config.vocab, config.d_model],
-            &place(names::TOKEN_EMBED),
-            dtype,
-        )?;
-        let decoder_embed =
-            if decoder_d_model != config.d_model || map.contains_key(names::DECODER_TOKEN_EMBED) {
-                Some(take_tensor(
-                    map,
-                    names::DECODER_TOKEN_EMBED,
-                    [config.vocab, decoder_d_model],
-                    &place(names::DECODER_TOKEN_EMBED),
-                    dtype,
-                )?)
+        let (embed, decoder_embed, eagle_in, eagle_out, root_device) =
+            if let Some(h) = config.eagle_hidden_dim {
+                let dev = place(names::EAGLE_IN_WEIGHT);
+                let eagle_in = Linear::from_parts(
+                    take_tensor(
+                        map,
+                        names::EAGLE_IN_WEIGHT,
+                        [2 * h, config.d_model],
+                        &dev,
+                        dtype,
+                    )?,
+                    take_tensor(map, names::EAGLE_IN_BIAS, [config.d_model], &dev, dtype)?,
+                );
+                let out_dev = place(names::EAGLE_OUT_WEIGHT);
+                let eagle_out = Linear::from_parts(
+                    take_tensor(
+                        map,
+                        names::EAGLE_OUT_WEIGHT,
+                        [decoder_d_model, h],
+                        &out_dev,
+                        dtype,
+                    )?,
+                    take_tensor(map, names::EAGLE_OUT_BIAS, [h], &out_dev, dtype)?,
+                );
+                (
+                    Tensor::<2>::zeros([1, config.d_model], (&dev, DType::from(dtype))),
+                    None,
+                    Some(eagle_in),
+                    Some(eagle_out),
+                    dev,
+                )
             } else {
-                None
+                let embed_dev = place(names::TOKEN_EMBED);
+                let embed = take_tensor(
+                    map,
+                    names::TOKEN_EMBED,
+                    [config.vocab, config.d_model],
+                    &embed_dev,
+                    dtype,
+                )?;
+                let decoder_embed = if decoder_d_model != config.d_model
+                    || map.contains_key(names::DECODER_TOKEN_EMBED)
+                {
+                    Some(take_tensor(
+                        map,
+                        names::DECODER_TOKEN_EMBED,
+                        [config.vocab, decoder_d_model],
+                        &place(names::DECODER_TOKEN_EMBED),
+                        dtype,
+                    )?)
+                } else {
+                    None
+                };
+                (embed, decoder_embed, None, None, embed_dev)
             };
         let cond_proj = if let Some(cond_dim) = config.cond_dim {
             Some(Linear::from_parts(
@@ -866,22 +968,29 @@ impl Photon {
         } else {
             None
         };
-        let lm_head = Linear::from_parts(
-            take_tensor(
-                map,
-                names::LM_HEAD_WEIGHT,
-                [decoder_d_model, config.vocab],
-                &place(names::LM_HEAD_WEIGHT),
-                dtype,
-            )?,
-            take_tensor(
-                map,
-                names::LM_HEAD_BIAS,
-                [config.vocab],
-                &place(names::LM_HEAD_BIAS),
-                dtype,
-            )?,
-        );
+        let lm_head = if config.eagle_hidden_dim.is_some() {
+            Linear::from_parts(
+                Tensor::<2>::zeros([1, 1], (&root_device, DType::from(dtype))),
+                Tensor::<1>::zeros([1], (&root_device, DType::from(dtype))),
+            )
+        } else {
+            Linear::from_parts(
+                take_tensor(
+                    map,
+                    names::LM_HEAD_WEIGHT,
+                    [decoder_d_model, config.vocab],
+                    &place(names::LM_HEAD_WEIGHT),
+                    dtype,
+                )?,
+                take_tensor(
+                    map,
+                    names::LM_HEAD_BIAS,
+                    [config.vocab],
+                    &place(names::LM_HEAD_BIAS),
+                    dtype,
+                )?,
+            )
+        };
 
         let mut encoder = Vec::with_capacity(levels);
         let mut decoder = Vec::with_capacity(levels);
@@ -1001,10 +1110,12 @@ impl Photon {
 
         Ok(Self {
             config,
-            device: place(names::TOKEN_EMBED),
+            device: root_device,
             embed,
             decoder_embed,
             cond_proj,
+            eagle_in,
+            eagle_out,
             encoder,
             decoder,
             lm_head,

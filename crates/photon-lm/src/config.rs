@@ -158,6 +158,12 @@ pub struct PhotonConfig {
     /// embeddings at encoder input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cond_dim: Option<usize>,
+    /// When set, the model is an EAGLE-style hidden-state drafter reusing a
+    /// base model's frozen `embed` and `lm_head` of width `H`: it stores
+    /// `eagle_in: Linear(2*H -> d_model)` and `eagle_out: Linear(decoder_d_model -> H)`
+    /// instead of vocab-sized `embed` / `lm_head` tables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eagle_hidden_dim: Option<usize>,
     /// Longest supported token sequence.
     pub max_seq_len: usize,
     /// Levels, bottom (level 1) first.
@@ -177,6 +183,7 @@ impl PhotonConfig {
             d_model,
             decoder_d_model: None,
             cond_dim: None,
+            eagle_hidden_dim: None,
             max_seq_len,
             levels,
             recursive_weight: 0.0,
@@ -250,6 +257,11 @@ impl PhotonConfig {
         }
         if matches!(self.cond_dim, Some(0)) {
             return Err(ConfigError::new("cond_dim must be non-zero when set"));
+        }
+        if matches!(self.eagle_hidden_dim, Some(0)) {
+            return Err(ConfigError::new(
+                "eagle_hidden_dim must be non-zero when set",
+            ));
         }
         if self.levels.is_empty() {
             return Err(ConfigError::new("at least one level is required"));
