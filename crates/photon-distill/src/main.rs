@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail};
 use photon_distill::{
     DataSource, TrainConfig,
-    data::{TokenDataset, TopKTeacherShard},
+    data::{EagleShard, TokenDataset, TopKTeacherShard},
     load_bundle,
     optim::{AdamWConfig, TrainablePhoton},
     parse_dtype, train,
@@ -15,7 +15,7 @@ const USAGE: &str = "\
 usage: photon-distill [--bundle <in.photon|in.json> | --tiny | --drafter --vocab V]
                       [--d-model N] [--chunk-len N] [--cond-dim N]
                       [--out <out.photon>] [--data <tokens.bin>]
-                      [--teacher <logits.klogits>]
+                      [--teacher <logits.klogits>] [--eagle <shard.eagle>]
                       [--backend flex|cuda|wgpu|cpu] [--dtype f32|bf16|f16]
                       [--batch N] [--seq-len N] [--steps N]
                       [--lr F] [--warmup N] [--weight-decay F] [--beta F]
@@ -28,6 +28,7 @@ fn drafter_config(
     d_model: usize,
     chunk_len: usize,
     cond_dim: Option<usize>,
+    eagle_hidden_dim: Option<usize>,
 ) -> PhotonConfig {
     let heads = (d_model / 64).max(2);
     let mut level1 = LevelConfig::new(chunk_len, d_model, heads, 2, ChunkerKind::Linear);
@@ -39,6 +40,7 @@ fn drafter_config(
         d_model,
         decoder_d_model: None,
         cond_dim,
+        eagle_hidden_dim,
         max_seq_len: 1024,
         levels: vec![level1],
         recursive_weight: 0.5,
@@ -76,6 +78,7 @@ fn main() -> Result<()> {
     let mut out_path: Option<PathBuf> = None;
     let mut data_path: Option<PathBuf> = None;
     let mut teacher_path: Option<PathBuf> = None;
+    let mut eagle_path: Option<PathBuf> = None;
     let mut backend: Option<String> = None;
     let mut dtype_str = String::from("bf16");
     let mut batch_size = 4usize;
@@ -109,6 +112,7 @@ fn main() -> Result<()> {
             "--out" => out_path = Some(PathBuf::from(args.next().context("--out")?)),
             "--data" => data_path = Some(PathBuf::from(args.next().context("--data")?)),
             "--teacher" => teacher_path = Some(PathBuf::from(args.next().context("--teacher")?)),
+            "--eagle" => eagle_path = Some(PathBuf::from(args.next().context("--eagle")?)),
             "--backend" => backend = Some(args.next().context("--backend")?),
             "--dtype" => dtype_str = args.next().context("--dtype")?,
             "--batch" => batch_size = args.next().context("--batch")?.parse()?,
@@ -131,6 +135,7 @@ fn main() -> Result<()> {
     let device = resolve_device(backend.as_deref())?;
     let dtype = parse_dtype(&dtype_str)?;
 
+    let eagle_shard = eagle_path.as_deref().map(EagleShard::open).transpose()?;
     let teacher_shard = teacher_path
         .as_deref()
         .map(TopKTeacherShard::open)
@@ -138,6 +143,7 @@ fn main() -> Result<()> {
     let inferred_cond_dim = teacher_shard
         .as_ref()
         .and_then(|s| (s.hidden_dim > 0).then_some(s.hidden_dim));
+    let inferred_eagle_dim = eagle_shard.as_ref().map(|s| s.hidden_dim);
 
     let model = match (bundle_path, tiny, drafter) {
         (Some(path), false, false) => {
@@ -147,9 +153,22 @@ fn main() -> Result<()> {
         }
         (None, true, false) => Photon::new(PhotonConfig::tiny(), &device).cast(dtype),
         (None, false, true) => {
-            let vocab = drafter_vocab.context("--drafter requires --vocab <V>")?;
-            let cond_dim = drafter_cond_dim.or(inferred_cond_dim);
-            let cfg = drafter_config(vocab, drafter_d_model, drafter_chunk_len, cond_dim);
+            let vocab = drafter_vocab.unwrap_or(1);
+            if inferred_eagle_dim.is_none() && drafter_vocab.is_none() {
+                bail!("--drafter requires --vocab <V> (unless --eagle is provided)");
+            }
+            let cond_dim = if inferred_eagle_dim.is_some() {
+                None
+            } else {
+                drafter_cond_dim.or(inferred_cond_dim)
+            };
+            let cfg = drafter_config(
+                vocab,
+                drafter_d_model,
+                drafter_chunk_len,
+                cond_dim,
+                inferred_eagle_dim,
+            );
             Photon::new(cfg, &device).cast(dtype)
         }
         (None, false, false) => {
@@ -162,12 +181,14 @@ fn main() -> Result<()> {
     let compression = model.config.cumulative_chunk(model.config.levels());
     let seq_len = seq_len.unwrap_or(compression * 2);
 
-    let source = if let Some(shard) = teacher_shard {
+    let source = if let Some(shard) = eagle_shard {
+        DataSource::Eagle(shard)
+    } else if let Some(shard) = teacher_shard {
         DataSource::Teacher(shard)
     } else if let Some(path) = data_path {
         DataSource::Tokens(TokenDataset::from_u32_bin(&path)?)
     } else {
-        eprintln!("no --data or --teacher supplied; using synthetic pattern dataset");
+        eprintln!("no --data, --teacher, or --eagle supplied; using synthetic pattern dataset");
         DataSource::Tokens(TokenDataset::synthetic(
             vocab,
             (seq_len * batch_size * 8).max(1024),
@@ -176,8 +197,9 @@ fn main() -> Result<()> {
 
     let mut trainable = TrainablePhoton::new(model, dtype, freeze_embed);
     eprintln!(
-        "photon-distill: vocab={vocab}, compression={compression}, cond_dim={:?}, trainable_params={}, dtype={dtype_str}, freeze_embed={freeze_embed}",
+        "photon-distill: vocab={vocab}, compression={compression}, cond_dim={:?}, eagle_hidden_dim={:?}, trainable_params={}, dtype={dtype_str}, freeze_embed={freeze_embed}",
         trainable.model.config.cond_dim,
+        trainable.model.config.eagle_hidden_dim,
         trainable.trainable_params(),
     );
 

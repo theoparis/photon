@@ -294,7 +294,7 @@ fn for_each_trainable_param(
     freeze_embed: bool,
     f: &mut dyn FnMut(ParamRef<'_>),
 ) {
-    if !freeze_embed {
+    if !freeze_embed && model.config.eagle_hidden_dim.is_none() {
         f(ParamRef::D2(&mut model.embed));
         if let Some(de) = &mut model.decoder_embed {
             f(ParamRef::D2(de));
@@ -303,6 +303,12 @@ fn for_each_trainable_param(
     }
     if let Some(proj) = &mut model.cond_proj {
         visit_linear(proj, f);
+    }
+    if let Some(ein) = &mut model.eagle_in {
+        visit_linear(ein, f);
+    }
+    if let Some(eout) = &mut model.eagle_out {
+        visit_linear(eout, f);
     }
     for s in &mut model.start_latents {
         f(ParamRef::D1(s));

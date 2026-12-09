@@ -5,7 +5,7 @@ pub mod kd;
 pub mod optim;
 
 use anyhow::{Context, Result, ensure};
-use data::{TokenDataset, TopKTeacherShard};
+use data::{EagleShard, TokenDataset, TopKTeacherShard};
 use optim::{AdamWConfig, TrainablePhoton};
 use photon_lm::{
     Photon,
@@ -47,10 +47,11 @@ pub struct TrainSummary {
     pub steps: usize,
 }
 
-/// Source of training batches (either raw token IDs or a teacher top-K logit shard).
+/// Source of training batches (raw token IDs, top-K teacher logits, or EAGLE hidden states).
 pub enum DataSource {
     Tokens(TokenDataset),
     Teacher(TopKTeacherShard),
+    Eagle(EagleShard),
 }
 
 /// Cosine learning rate schedule with linear warmup.
@@ -111,42 +112,53 @@ pub fn train(
 
     for step in 0..cfg.steps {
         let lr = cosine_lr(step, cfg.steps, cfg.warmup_steps, cfg.lr);
-        let (tokens, teacher, cond) = match source {
-            DataSource::Tokens(ds) => (
-                ds.batch(step, cfg.batch_size, cfg.seq_len, device),
-                None,
-                None,
-            ),
+        let (total_loss, tok_val, rec_val, kd_val) = match source {
+            DataSource::Eagle(shard) => {
+                let (embed, h_prev) = shard.batch(step, cfg.batch_size, cfg.seq_len, device);
+                let out = trainable.model.forward_eagle_batched(embed, h_prev.clone());
+                let h_loss = kd::eagle_hidden_loss(out.predicted_hidden, h_prev);
+                let h_val = h_loss.clone().into_scalar::<f32>();
+                (h_loss, h_val, 0.0, 0.0)
+            }
+            DataSource::Tokens(ds) => {
+                let tokens = ds.batch(step, cfg.batch_size, cfg.seq_len, device);
+                let out = trainable.model.forward_batched(tokens.clone());
+                let parts = photon_loss_batched(
+                    out.reconstruction_logits,
+                    tokens,
+                    &out.reconstructions,
+                    &out.encoder_states,
+                    &out.hierarchy,
+                    cfg.beta,
+                );
+                let tok_val = parts.token.into_scalar::<f32>();
+                let rec_val = parts.recursive.into_scalar::<f32>();
+                (parts.total, tok_val, rec_val, 0.0)
+            }
             DataSource::Teacher(shard) => {
-                let (tok, ids, logits, cond) =
+                let (tokens, t_ids, t_logits, cond) =
                     shard.batch(step, cfg.batch_size, cfg.seq_len, device);
-                (tok, Some((ids, logits)), cond)
+                let out = trainable
+                    .model
+                    .forward_batched_with_cond(tokens.clone(), cond);
+                let parts = photon_loss_batched(
+                    out.reconstruction_logits.clone(),
+                    tokens,
+                    &out.reconstructions,
+                    &out.encoder_states,
+                    &out.hierarchy,
+                    cfg.beta,
+                );
+                let kd = kd::top_k_kl_loss(out.reconstruction_logits, t_ids, t_logits, cfg.kd_temp);
+                let kd_val = kd.clone().into_scalar::<f32>();
+                let tok_val = parts.token.into_scalar::<f32>();
+                let rec_val = parts.recursive.into_scalar::<f32>();
+                let combined = parts.total.add(kd.mul_scalar(cfg.kd_weight));
+                (combined, tok_val, rec_val, kd_val)
             }
         };
 
-        let out = trainable
-            .model
-            .forward_batched_with_cond(tokens.clone(), cond);
-        let parts = photon_loss_batched(
-            out.reconstruction_logits.clone(),
-            tokens,
-            &out.reconstructions,
-            &out.encoder_states,
-            &out.hierarchy,
-            cfg.beta,
-        );
-        let (total_loss, kd_val) = if let Some((t_ids, t_logits)) = teacher {
-            let kd = kd::top_k_kl_loss(out.reconstruction_logits, t_ids, t_logits, cfg.kd_temp);
-            let kd_scalar = kd.clone().into_scalar::<f32>();
-            let combined = parts.total.add(kd.mul_scalar(cfg.kd_weight));
-            (combined, kd_scalar)
-        } else {
-            (parts.total, 0.0)
-        };
-
         let loss_val = total_loss.clone().into_scalar::<f32>();
-        let tok_val = parts.token.into_scalar::<f32>();
-        let rec_val = parts.recursive.into_scalar::<f32>();
         if step == 0 {
             initial_loss = loss_val;
         }
@@ -401,5 +413,64 @@ mod tests {
             .try_to_vec()
             .unwrap();
         assert_ne!(cond_before, cond_after, "cond_proj must receive gradients");
+    }
+
+    #[test]
+    fn eagle_hidden_regression_reduces_loss_in_f32_and_bf16() {
+        let device = Device::flex();
+        let seq_len = 32;
+        let hidden_dim = 12;
+        let tokens: Vec<u32> = (0..seq_len).map(|i| (i % 8) as u32).collect();
+        let mut embed_bf16 = Vec::with_capacity(seq_len * hidden_dim);
+        let mut hidden_bf16 = Vec::with_capacity(seq_len * hidden_dim);
+        for i in 0..seq_len {
+            let tok = i % 8;
+            for h in 0..hidden_dim {
+                let e = if h == tok { 1.0 } else { 0.0 };
+                let prev = if i > 0 && h == ((i - 1) % 8) {
+                    1.0
+                } else {
+                    0.0
+                };
+                embed_bf16.push(data::f32_to_bf16_bits(e));
+                hidden_bf16.push(data::f32_to_bf16_bits(prev));
+            }
+        }
+        let shard = EagleShard {
+            seq_len,
+            hidden_dim,
+            tokens,
+            embed_bf16,
+            hidden_bf16,
+        };
+        let ds = DataSource::Eagle(shard);
+        for dtype in [FloatDType::F32, FloatDType::BF16] {
+            let mut model_cfg = PhotonConfig::tiny();
+            model_cfg.vocab = 248_320;
+            model_cfg.eagle_hidden_dim = Some(hidden_dim);
+            let model = Photon::new(model_cfg, &device);
+            let mut trainable = TrainablePhoton::new(model, dtype, false);
+            let cfg = TrainConfig {
+                batch_size: 2,
+                seq_len: 8,
+                steps: 20,
+                lr: 1e-2,
+                warmup_steps: 2,
+                adamw: AdamWConfig::default(),
+                beta: 0.0,
+                kd_weight: 0.0,
+                kd_temp: 1.0,
+                log_every: 0,
+                save_every: 0,
+                out_path: None,
+            };
+            let summary = train(&mut trainable, &ds, &cfg, &device).unwrap();
+            assert!(
+                summary.final_loss < summary.initial_loss * 0.7,
+                "{dtype:?}: EAGLE loss did not drop enough ({} -> {})",
+                summary.initial_loss,
+                summary.final_loss
+            );
+        }
     }
 }

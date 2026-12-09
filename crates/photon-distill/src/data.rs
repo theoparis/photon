@@ -8,6 +8,8 @@ use std::{fs::File, io::Write, path::Path};
 pub const KLOGITS_MAGIC: &[u8; 8] = b"KLOGITS1";
 /// Magic bytes for a sparse top-K teacher logit + BF16 hidden-state shard (v2).
 pub const KLOGITS2_MAGIC: &[u8; 8] = b"KLOGITS2";
+/// Magic bytes for an EAGLE hidden-state + token-embedding shard (`EAGLE1`).
+pub const EAGLE_MAGIC: &[u8; 8] = b"EAGLE1\0\0";
 
 /// Round an `f32` to IEEE-754 `bf16` raw bits (round-to-nearest-even).
 #[inline]
@@ -305,5 +307,135 @@ impl TopKTeacherShard {
             Tensor::<3>::from_data(TensorData::new(flat_hidden, [batch, seq_len, hdim]), device)
         });
         (tokens, ids, logits, cond)
+    }
+}
+
+/// EAGLE-style hidden-state training shard (`EAGLE1`): stores base-model BF16
+/// token embeddings `e[t]` and aligned normed hidden states `h_prev[t] = h[t - 1]`.
+///
+/// Binary layout (`EAGLE1\0\0`, little-endian):
+/// - `magic`: `[u8; 8]` = `b"EAGLE1\0\0"`
+/// - `seq_len`: `u64`
+/// - `hidden_dim`: `u32`
+/// - `tokens`: `[u32; seq_len]`
+/// - `embed_bf16`: `[u16; seq_len * hidden_dim]`
+/// - `hidden_bf16`: `[u16; seq_len * hidden_dim]`
+pub struct EagleShard {
+    pub seq_len: usize,
+    pub hidden_dim: usize,
+    pub tokens: Vec<u32>,
+    pub embed_bf16: Vec<u16>,
+    pub hidden_bf16: Vec<u16>,
+}
+
+impl EagleShard {
+    /// Read an `EAGLE1` shard from disk.
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        // SAFETY: read-only mapping dropped before returning.
+        let bytes = unsafe { memmap2::Mmap::map(&file) }
+            .with_context(|| format!("mapping {}", path.display()))?;
+        if bytes.len() < 20 || &bytes[..8] != EAGLE_MAGIC {
+            bail!("{}: not an EAGLE1 shard", path.display());
+        }
+        let seq_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+        let hidden_dim = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+        ensure!(seq_len > 0 && hidden_dim > 0, "empty EAGLE1 shard");
+
+        let tokens_bytes = seq_len * 4;
+        let feat_bytes = seq_len * hidden_dim * 2;
+        let expected = 20 + tokens_bytes + feat_bytes * 2;
+        ensure!(
+            bytes.len() == expected,
+            "{}: expected {expected} bytes, got {}",
+            path.display(),
+            bytes.len()
+        );
+
+        let mut off = 20;
+        let tokens: Vec<u32> = bytes[off..off + tokens_bytes]
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        off += tokens_bytes;
+        let embed_bf16: Vec<u16> = bytes[off..off + feat_bytes]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        off += feat_bytes;
+        let hidden_bf16: Vec<u16> = bytes[off..off + feat_bytes]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+
+        Ok(Self {
+            seq_len,
+            hidden_dim,
+            tokens,
+            embed_bf16,
+            hidden_bf16,
+        })
+    }
+
+    /// Write an `EAGLE1` shard to disk.
+    pub fn write(&self, path: &Path) -> Result<()> {
+        ensure!(self.tokens.len() == self.seq_len);
+        ensure!(self.embed_bf16.len() == self.seq_len * self.hidden_dim);
+        ensure!(self.hidden_bf16.len() == self.seq_len * self.hidden_dim);
+        let mut f = std::io::BufWriter::with_capacity(
+            4 * 1024 * 1024,
+            File::create(path).with_context(|| format!("creating {}", path.display()))?,
+        );
+        f.write_all(EAGLE_MAGIC)?;
+        f.write_all(&(self.seq_len as u64).to_le_bytes())?;
+        f.write_all(&(self.hidden_dim as u32).to_le_bytes())?;
+        for &t in &self.tokens {
+            f.write_all(&t.to_le_bytes())?;
+        }
+        for &e in &self.embed_bf16 {
+            f.write_all(&e.to_le_bytes())?;
+        }
+        for &h in &self.hidden_bf16 {
+            f.write_all(&h.to_le_bytes())?;
+        }
+        f.flush()?;
+        Ok(())
+    }
+
+    /// Sample a `[batch, seq_len, hidden_dim]` pair of `(embed, h_prev)` tensors.
+    pub fn batch(
+        &self,
+        step: usize,
+        batch: usize,
+        seq_len: usize,
+        device: &Device,
+    ) -> (Tensor<3>, Tensor<3>) {
+        assert!(
+            self.seq_len >= seq_len,
+            "EAGLE shard length {} < seq_len {seq_len}",
+            self.seq_len
+        );
+        let max_start = (self.seq_len - seq_len).max(1);
+        let hdim = self.hidden_dim;
+        let mut flat_e = Vec::with_capacity(batch * seq_len * hdim);
+        let mut flat_h = Vec::with_capacity(batch * seq_len * hdim);
+        for b in 0..batch {
+            let start = (step
+                .wrapping_mul(batch)
+                .wrapping_add(b)
+                .wrapping_mul(seq_len.max(1)))
+                % max_start;
+            for t in 0..seq_len {
+                let base = (start + t) * hdim;
+                for j in 0..hdim {
+                    flat_e.push(bf16_bits_to_f32(self.embed_bf16[base + j]));
+                    flat_h.push(bf16_bits_to_f32(self.hidden_bf16[base + j]));
+                }
+            }
+        }
+        let embed = Tensor::<3>::from_data(TensorData::new(flat_e, [batch, seq_len, hdim]), device);
+        let h_prev =
+            Tensor::<3>::from_data(TensorData::new(flat_h, [batch, seq_len, hdim]), device);
+        (embed, h_prev)
     }
 }

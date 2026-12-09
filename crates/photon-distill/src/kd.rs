@@ -46,3 +46,44 @@ pub fn top_k_kl_loss(
     let kl_per_pos = p.mul(log_p.sub(log_q)).sum_dim(1);
     kl_per_pos.mean().mul_scalar(temperature * temperature)
 }
+
+/// Combined MSE + cosine distance loss for EAGLE hidden-state regression (`[B, T, H]`).
+///
+/// Drops position `t = 0` when `T > 1` so window-start zero hidden states do not
+/// distort the learned start latent. Computed in `F32` for stability.
+pub fn eagle_hidden_loss(pred: Tensor<3>, target: Tensor<3>) -> Tensor<1> {
+    let [batch, seq_len, hidden] = pred.dims();
+    assert_eq!(target.dims(), [batch, seq_len, hidden]);
+    let device = pred.device();
+    let pred_f32 = if pred.dtype() == DType::F32 {
+        pred
+    } else {
+        pred.cast(FloatDType::F32)
+    };
+    let target_f32 = {
+        let t = target.to_device(&device);
+        if t.dtype() == DType::F32 {
+            t
+        } else {
+            t.cast(FloatDType::F32)
+        }
+    };
+    let (p, t, rows) = if seq_len > 1 {
+        (
+            pred_f32.narrow(1, 1, seq_len - 1),
+            target_f32.narrow(1, 1, seq_len - 1),
+            batch * (seq_len - 1),
+        )
+    } else {
+        (pred_f32, target_f32, batch * seq_len)
+    };
+    let p_flat = p.reshape([rows, hidden]);
+    let t_flat = t.reshape([rows, hidden]);
+    let mse = p_flat.clone().sub(t_flat.clone()).powf_scalar(2.0).mean();
+
+    let dot = p_flat.clone().mul(t_flat.clone()).sum_dim(1);
+    let p_norm = p_flat.powf_scalar(2.0).sum_dim(1).add_scalar(1e-8).sqrt();
+    let t_norm = t_flat.powf_scalar(2.0).sum_dim(1).add_scalar(1e-8).sqrt();
+    let cos_dist = dot.div(p_norm.mul(t_norm)).neg().add_scalar(1.0).mean();
+    mse.add(cos_dist)
+}
