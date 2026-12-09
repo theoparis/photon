@@ -141,21 +141,32 @@ impl Photon {
         self.forward_with_prefix(tokens, true)
     }
 
-    fn forward_with_prefix(&self, tokens: Tensor<1, Int>, oracle_prefix: bool) -> PhotonOutput {
+    /// Run only the bottom-up encoder hierarchy on `[T]` token ids, returning
+    /// `X^(l)` for `l = 0..=L` without running the decoder or `lm_head`.
+    pub fn encode(&self, tokens: Tensor<1, Int>) -> Vec<Tensor<2>> {
         let seq_len = tokens.dims()[0];
-        let hierarchy = Hierarchy::new(seq_len, &self.chunk_lens())
+        Hierarchy::new(seq_len, &self.chunk_lens())
             .unwrap_or_else(|err| panic!("cannot build hierarchy for {seq_len} tokens: {err}"));
 
         let x0 = self
             .embed
             .clone()
-            .select(0, tokens.clone().to_device(&self.embed.device()));
-        let decoder_x0 = self.decoder_token_states(tokens);
+            .select(0, tokens.to_device(&self.embed.device()));
         let mut encoder_states = vec![x0];
         for (i, level) in self.encoder.iter().enumerate() {
             let x = level.forward(encoder_states[i].clone());
             encoder_states.push(x);
         }
+        encoder_states
+    }
+
+    fn forward_with_prefix(&self, tokens: Tensor<1, Int>, oracle_prefix: bool) -> PhotonOutput {
+        let seq_len = tokens.dims()[0];
+        let hierarchy = Hierarchy::new(seq_len, &self.chunk_lens())
+            .unwrap_or_else(|err| panic!("cannot build hierarchy for {seq_len} tokens: {err}"));
+
+        let encoder_states = self.encode(tokens.clone());
+        let decoder_x0 = self.decoder_token_states(tokens);
 
         let levels = self.config.levels();
         let mut x_hat = encoder_states[levels].clone();

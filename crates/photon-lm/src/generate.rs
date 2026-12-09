@@ -240,20 +240,20 @@ impl ScheduleModel for PhotonPath<'_> {
             .copied()
             .chain(tokens.iter().copied())
             .collect();
-        let out = self.model.forward(Tensor::<1, Int>::from_ints(
+        let encoder_states = self.model.encode(Tensor::<1, Int>::from_ints(
             all.as_slice(),
             &self.model.device,
         ));
         for l in 1..=levels {
-            let units = out.encoder_states[l].dims()[0];
-            self.prev_latents[l - 1] = out.encoder_states[l]
+            let units = encoder_states[l].dims()[0];
+            self.prev_latents[l - 1] = encoder_states[l]
                 .clone()
                 .narrow(0, units - 1, 1)
                 .squeeze_dim::<1>(0);
         }
         let top = &self.model.config.levels[levels - 1];
         self.model.encoder[levels - 1].chunker.forward(
-            out.encoder_states[levels - 1].clone(),
+            encoder_states[levels - 1].clone(),
             top.chunk_len,
             top.hidden,
         )
@@ -296,23 +296,19 @@ impl Photon {
         );
 
         let mut tokens: Vec<i32> = prompt.into_data().try_to_vec().unwrap();
-        let out = self.forward(Tensor::<1, Int>::from_ints(tokens.as_slice(), &self.device));
+        let encoder_states =
+            self.encode(Tensor::<1, Int>::from_ints(tokens.as_slice(), &self.device));
         let top = &self.config.levels[levels - 1];
         let top_inputs = self.encoder[levels - 1].chunker.forward(
-            out.encoder_states[levels - 1].clone(),
+            encoder_states[levels - 1].clone(),
             top.chunk_len,
             top.hidden,
         );
-        let top_states = out.encoder_states[levels].clone();
+        let top_states = encoder_states[levels].clone();
         let last = top_states.dims()[0] - 1;
         let top_state = top_states.narrow(0, last, 1);
 
-        let mut path = PhotonPath::new(
-            self,
-            &out.encoder_states,
-            tokens.clone(),
-            top_inputs.clone(),
-        );
+        let mut path = PhotonPath::new(self, &encoder_states, tokens.clone(), top_inputs.clone());
         let steps = cfg.max_new_tokens.div_ceil(batch);
         let outcome = run_schedule(&mut path, cfg.mode, top_inputs, top_state, steps);
         tokens.extend(outcome.tokens);
